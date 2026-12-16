@@ -1,0 +1,26 @@
+# Private planning files
+IDEA.md
+SPIKE.md
+spike.md
+PLAN.md
+SLICES.md
+
+# Env files
+.env
+.env.*
+
+# Node keys, secrets and node data
+key
+keys/
+*.key
+*.pem
+ckb/
+fiber/
+nodes/
+.secrets/
+secrets/
+
+# Local tooling / OS
+.claude/
+.DS_Store
+node_modules/

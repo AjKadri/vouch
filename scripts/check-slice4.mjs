@@ -214,18 +214,18 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
   {
     const again = await newJob(J.tech);
     expect('same visitor, second active bond: 429 with a clear message, nothing locked', again.status === 429 && /already have a bond locked/.test(again.json.error) && (await status()).heldSlices === 10, again.json.error);
-    // two more visitors from this address, then the fourth is refused
-    for (let i = 0; i < 2; i++) {
+    // seven more visitors from this address make eight active bonds, then the ninth is refused
+    for (let i = 0; i < 7; i++) {
       const b = asTech(new Browser(PUBLIC));
       const r = await newJob(b);
       if (r.status !== 201) throw new Error(`extra job ${i} failed: ${r.status} ${r.text}`);
       extra.push({ tech: b, id: r.json.id, token: r.json.techToken });
     }
-    const fourth = await newJob(new Browser(PUBLIC));
-    expect('a fourth visitor from the same network address: 429, "your network"', fourth.status === 429 && /your network/.test(fourth.json.error), fourth.json.error);
+    const ninth = await newJob(new Browser(PUBLIC));
+    expect('a ninth visitor from the same network address: 429, "your network", with when to try again', ninth.status === 429 && /Your network/.test(ninth.json.error) && /within \d+ (second|minute)/.test(ninth.json.error), ninth.json.error);
     const spoof = await fetch(`${PUBLIC}/api/jobs`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.77', 'x-real-ip': '203.0.113.78' }, body: JSON.stringify({ techName: TAG, customerName: 'Spoof', payEvery: '10s', window: { kind: 'relative', minutes: 1 } }) });
     const sp = await spoof.json();
-    expect('claiming another address with X-Forwarded-For does not get past the limit', spoof.status === 429 && /your network/.test(sp.error), `${spoof.status}`);
+    expect('claiming another address with X-Forwarded-For does not get past the limit', spoof.status === 429 && /Your network/.test(sp.error), `${spoof.status}`);
 
     const salt = db("SELECT value FROM meta WHERE key = 'ip_salt'")[0].value;
     const macIp = ssh('echo $SSH_CLIENT').trim().split(' ')[0];
@@ -247,7 +247,7 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
     for (const e of extra) await api(e.tech, `/api/t/${e.token}/withdraw`, {});
     await release(extra);
     const ev = await Promise.all(extra.map((e) => api(e.tech, `/api/t/${e.token}`)));
-    expect('the technician takes three unaccepted offers back: each ends declined, 0 paid, 10 returned', ev.every((r) => r.json.result === 'declined' && r.json.paid === 0 && r.json.returned === 10));
+    expect('the technician takes the extra unaccepted offers back: each ends declined, 0 paid, 10 returned', ev.every((r) => r.json.result === 'declined' && r.json.paid === 0 && r.json.returned === 10));
     const wd = await api(J.tech, `/api/t/${J.token}/withdraw`, {});
     expect('but an accepted job can not be taken back by the technician (409), and nothing changes', wd.status === 409 && (await view(J)).state !== 'declined');
   }
@@ -315,7 +315,7 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
   // ═════════ 9. Per-visitor daily limit ═════════
   console.log('\n== 9. Jobs per day per visitor');
   {
-    setSetting('visitor_daily_max', 2); // the real limit is 5; lowered so the check doesn't spend a real visitor's day
+    setSetting('visitor_daily_max', 2); // the real limit is 20; lowered so the check doesn't spend a real visitor's day
     const V = asTech(new Browser(PUBLIC));
     for (let i = 0; i < 2; i++) {
       const r = await newJob(V);
@@ -325,9 +325,9 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
       await done(j, 60_000);
     }
     const third = await newJob(V);
-    expect('a third job in a day (limit lowered to 2 for this test): 429 with a clear message', third.status === 429 && /limit of 2 jobs/.test(third.json.error), third.json.error);
+    expect('a third job in a day (limit lowered to 2 for this test): 429 with a clear message', third.status === 429 && /limit of 2 jobs/.test(third.json.error) && /again in \d+ hours?/.test(third.json.error) && third.json.retryAfterSeconds > 23 * 3600, third.json.error);
     restoreSettings();
-    expect('the real limits are what ships: 1 active, 5 a day per visitor; 8 active, 20 a day per address', db("SELECT COUNT(*) AS c FROM settings WHERE key IN ('visitor_active_max','visitor_daily_max','ip_active_max','ip_daily_max')")[0].c === 0);
+    expect('the real limits are what ships: 1 active, 20 a day per visitor; 8 active, 20 a day per address', db("SELECT COUNT(*) AS c FROM settings WHERE key IN ('visitor_active_max','visitor_daily_max','ip_active_max','ip_daily_max')")[0].c === 0);
   }
 
   // ═════════ 10. Fill the channels ═════════

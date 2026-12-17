@@ -2,26 +2,16 @@ import { useEffect, useState } from 'react';
 import { api, fmtClock, fmtDur, usePoll } from './api';
 import { Slices, TestNotice, type SliceV } from './Slices';
 import { custKey } from './share';
+import { closedUnaccepted, customerEnding, customerHeading, type Ending } from './endings';
 
-type CustJob = {
-  viewer: 'visitor' | 'other' | 'customer'; state: string; result: string | null; techName: string; customerName?: string;
+type CustJob = Ending & {
+  viewer: 'visitor' | 'other' | 'customer'; state: string; techName: string; customerName?: string;
   payEvery?: string; payEveryLabel?: string; windowKind?: string; windowMinutes?: number; closesAt?: number | null; arrivedAt?: number | null;
   serverNow: number; paid?: number; returned?: number; lost?: number; due?: number; slices?: SliceV[]; code?: { value: string; expiresAt: number } | null;
   privatePath?: string;
   pausedAt?: number | null; answerBy?: number | null; notHereAt?: number | null;
   cancelNow?: { stayPaid: number; returned: number } | null;
   lateRequest?: { status: string; moveMs: number; originalClosesAt: number; newClosesAt: number | null } | null;
-};
-
-// No amounts here: what you received is shown below, from the ledger.
-const RESULT: Record<string, string> = {
-  on_time: 'The technician arrived on time. Nothing was paid.',
-  late: 'The technician arrived late. The payments below are yours.',
-  no_show: 'The technician did not arrive in time and every slice fell due.',
-  declined: 'This job was cancelled before it started. Nothing was paid.',
-  expired: 'This job ended before the technician arrived. What was paid and what came back is shown below.',
-  unconfirmed: 'The technician said they had arrived and you did not answer in time. What had fallen due when they said it was paid to you; the rest went back to them.',
-  cancelled: 'You cancelled this job. What had fallen due by then was paid to you; the rest went back to the technician.',
 };
 
 const store = {
@@ -68,19 +58,22 @@ export function Customer({ id }: { id: string }) {
 
   if (j.viewer === 'other') {
     const active = j.state === 'accepted_elsewhere';
+    const closed = !active && closedUnaccepted(j);
     return (
       <main>
-        <h1>{j.techName}</h1>
+        <h1>{active ? j.techName : closed ? customerHeading(true, j, j.techName) : 'This job is over'}</h1>
         {claimMsg && <div className="error" role="alert">{claimMsg}</div>}
         {active ? (
           <div className="card">
             <b>This job was already accepted on another device.</b>
             <p className="muted">If that wasn't you, don't rely on it. Ask for a new link.</p>
           </div>
-        ) : <div className="card">This job has finished.</div>}
+        ) : closed ? <div className="card">{customerEnding(j, j.techName)}</div>
+          : <div className="card">This job was accepted on another device, and it has ended. If that was you, open your private link to see how.</div>}
       </main>
     );
   }
+  const over = j.state === 'returning' || j.state === 'done';
 
   const t = now();
   const lateMs = j.closesAt ? t - j.closesAt : 0;
@@ -91,7 +84,7 @@ export function Customer({ id }: { id: string }) {
 
   return (
     <main>
-      <h1>{j.techName} will come to you</h1>
+      <h1>{customerHeading(over, j, j.techName)}</h1>
       <TestNotice />
 
       {j.state === 'offered' && (
@@ -100,7 +93,7 @@ export function Customer({ id }: { id: string }) {
           <p>They have locked <b>10 test CKB</b> behind that promise. If they're late, you're paid <b>1 CKB {j.payEveryLabel}</b> you wait, up to 10 CKB. If they're on time, you get nothing and they keep it all.</p>
           <p className="muted"><b>Pays {j.payEveryLabel}.</b> The window starts the moment you tap Accept, and the clock starts when it closes.</p>
           <p>Locked now: <b>{j.slices!.length} of 10</b> slices.</p>
-          <Slices slices={j.slices!} />
+          <Slices slices={j.slices!} paidTo="you" returnedTo={j.techName} />
           <details><summary className="muted">Lock hashes, for checking</summary>{j.slices!.map((s) => <div key={s.n} className="mono">{s.n}. {s.hash}</div>)}</details>
           <p className="muted">Opening this page doesn't accept anything. Nothing starts until you tap Accept.</p>
           <div className="actions">
@@ -127,12 +120,12 @@ export function Customer({ id }: { id: string }) {
           ) : j.state === 'accepted' && j.closesAt && t <= j.closesAt ? (
             <>Arrival promised by <b>{fmtClock(j.closesAt)}</b><div className="big">{fmtDur(j.closesAt - t)}</div></>
           ) : (
-            <>Late by<div className="big">{fmtDur(lateMs)}</div>You've been paid <b>{j.paid} CKB</b>.</>
+            <>{j.techName} is late by<div className="big">{fmtDur(lateMs)}</div><b>{j.paid} CKB</b> paid to you so far.</>
           )}
           <p className="muted">Pays {j.payEveryLabel} after the window closes.</p>
           {j.code && (
             <>
-              <b>Show this code to the technician when they arrive</b>
+              <b>Show this code to {j.techName} when they arrive</b>
               <div className="big code" aria-label="Arrival code">{j.code.value}</div>
               <div className="muted">Changes in {Math.max(0, Math.ceil((j.code.expiresAt - t) / 1000))}s</div>
             </>
@@ -156,25 +149,25 @@ export function Customer({ id }: { id: string }) {
       {(j.state === 'returning' || j.state === 'done') && (
         <div className="card">
           <span className={`badge ${j.state === 'done' ? 'done' : ''}`}>{j.state === 'done' ? 'Finished' : 'Settling'}</span>
-          <p>{j.result ? RESULT[j.result] : ''}</p>
-          <p>You received <b>{j.paid} CKB</b>.</p>
+          <p>{customerEnding(j, j.techName)}</p>
+          {j.acceptedAt && <p><b>{j.paid} CKB</b> paid to you · <b>{j.returned} CKB</b> returned to {j.techName}</p>}
         </div>
       )}
 
       {(j.lost ?? 0) > 0 && (
         <div className="warn" role="status">
-          <b>{j.lost === 1 ? 'One slice' : `${j.lost} slices`} you were owed could not be paid.</b> The lock behind {j.lost === 1 ? 'it' : 'them'} was gone, so {j.lost === 1 ? 'it was' : 'they were'} not paid to you and went back to the technician. Vouch has been alerted. You received <b>{j.paid} CKB</b>.
+          <b>{j.lost === 1 ? 'One slice' : `${j.lost} slices`} you were owed could not be paid.</b> The lock behind {j.lost === 1 ? 'it' : 'them'} was gone, so {j.lost === 1 ? 'it was' : 'they were'} not paid to you and went back to {j.techName}. Vouch has been alerted. <b>{j.paid} CKB</b> paid to you.
         </div>
       )}
 
-      {j.state !== 'offered' && <Slices slices={j.slices!} />}
+      {j.state !== 'offered' && <Slices slices={j.slices!} paidTo="you" returnedTo={j.techName} />}
 
       {live && j.cancelNow && (
         <div className="card">
           {!asking ? (
             <>
               <b>Changed your mind?</b>
-              <p className="muted" style={{ margin: '2px 0 8px' }}>You can cancel until the technician's arrival is confirmed.</p>
+              <p className="muted" style={{ margin: '2px 0 8px' }}>You can cancel until {j.techName}'s arrival is confirmed.</p>
               <button type="button" className="secondary" onClick={() => { setAsking(true); setErr(''); }}>Cancel this job</button>
             </>
           ) : (
@@ -192,12 +185,12 @@ export function Customer({ id }: { id: string }) {
         </div>
       )}
 
-      {live && <p className="muted"><b>Known limitation:</b> if you say "not here" while the technician is really at your door, the clock starts again and they can lose up to the whole 10 CKB bond. Please answer honestly.</p>}
+      {live && <p className="muted"><b>Known limitation:</b> if you say "not here" while {j.techName} is really at your door, the clock starts again and they can lose up to the whole 10 CKB bond. Please answer honestly.</p>}
 
       {privateLink && (
         <div className="card">
           <b>Your private link</b>
-          <p className="muted">Switching phones, or this page opened inside WhatsApp? Open this link on the other phone or browser to get back to this same job. It holds the arrival code, so keep it to yourself and never send it to the technician.</p>
+          <p className="muted">Switching phones, or this page opened inside WhatsApp? Open this link on the other phone or browser to get back to this same job. It holds the arrival code, so keep it to yourself and never send it to {j.techName}.</p>
           <div className="link">
             <input readOnly value={privateLink} onFocus={(e) => e.target.select()} aria-label="Your private link" />
             <button type="button" className="secondary" onClick={() => { void navigator.clipboard?.writeText(privateLink).then(() => setCopied(true), () => setCopied(false)); }}>{copied ? 'Copied' : 'Copy'}</button>

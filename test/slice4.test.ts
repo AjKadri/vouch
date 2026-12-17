@@ -207,18 +207,22 @@ describe('guest limits', () => {
     await settle(f, a.id);
     expect((await f.jobs.createJob({ ...input }, o('v1'))).id).toBeTruthy();
   });
-  it('five jobs a day per visitor', async () => {
+  it('twenty jobs a day per visitor, and the refusal says exactly when the next one is allowed', async () => {
     const f = await fresh();
-    f.settings; // default 5
-    for (let i = 0; i < 5; i++) {
+    const first = Date.now();
+    for (let i = 0; i < 20; i++) {
       const j = await f.jobs.createJob({ ...input }, o('v2', `ip-${i}`)); // different addresses, so only the visitor limit can fire
       f.jobs.withdraw(j.techToken);
       await settle(f, j.id);
     }
+    vi.setSystemTime(first + 20 * 3600_000 + 30 * 60_000); // the first job turns 24 hours old in 3 h 30 min
     const e = await f.jobs.createJob({ ...input }, o('v2', 'ip-9')).catch((x) => x);
     expect(e.status).toBe(429);
-    expect(e.message).toMatch(/limit of 5 jobs/);
-    vi.setSystemTime(Date.now() + 25 * 3600_000);
+    expect(e.message).toBe("You've reached the limit of 20 jobs in 24 hours. You can create another in 3 hours 30 minutes.");
+    expect(e.retryAfter).toBe(3.5 * 3600);
+    vi.setSystemTime(first + 24 * 3600_000 - 1000);
+    expect((await f.jobs.createJob({ ...input }, o('v2', 'ip-9')).catch((x) => x)).status).toBe(429); // a second early: still no
+    vi.setSystemTime(first + 24 * 3600_000 + 1000);
     expect((await f.jobs.createJob({ ...input }, o('v2', 'ip-9'))).id).toBeTruthy();
   });
   it('eight active bonds per network address (mobile networks share one), however many visitor ids; another address is unaffected', async () => {
@@ -226,7 +230,7 @@ describe('guest limits', () => {
     for (let i = 0; i < 8; i++) await f.jobs.createJob({ ...input }, o(`vv${i}`, 'office'));
     const e = await f.jobs.createJob({ ...input }, o('vv-new', 'office')).catch((x) => x);
     expect(e.status).toBe(429);
-    expect(e.message).toMatch(/your network/);
+    expect(e.message).toMatch(/Your network already has 8 bonds locked.*within 16 minutes/);
     // Another address is not held back by the limit. (The stand-in has one channel, and eight bonds fill it, so it is "full", not 429.)
     const other = await f.jobs.createJob({ ...input }, o('vv-new', 'elsewhere')).catch((x) => x);
     expect(other.status).toBe(503);
@@ -242,7 +246,21 @@ describe('guest limits', () => {
     }
     const e = await f.jobs.createJob({ ...input }, o('d-last', 'busy')).catch((x) => x);
     expect(e.status).toBe(429);
-    expect(e.message).toMatch(/limit of 20 jobs/);
+    expect(e.message).toMatch(/your network has reached the limit of 20 jobs in 24 hours\. You can create another in 2[34] hours/);
+  });
+  it('a visitor with a bond locked is told what to do and by when, for each state the job can be in', async () => {
+    const f = await fresh();
+    const a = await f.jobs.createJob({ ...input }, o('v3'));
+    const again = async () => (await f.jobs.createJob({ ...input }, o('v3')).catch((x) => x)) as { status: number; message: string; retryAfter?: number };
+    let e = await again(); // offered: the offer ends by itself in 15 minutes
+    expect(e.message).toMatch(/Take that offer back.*in a few seconds.*comes back by itself in 16 minutes/);
+    expect(e.retryAfter).toBeUndefined(); // not certain, so no exact time is promised
+    f.jobs.accept(a.id); // 1-minute window, a slice every 10 s: over in at most 160 s
+    e = await again();
+    expect(e.message).toMatch(/job in progress.*if nothing changes, that is within 3 minutes/);
+    f.jobs.here(a.techToken); // paused: the customer has until the answer deadline, 5 minutes
+    e = await again();
+    expect(e.message).toMatch(/within 6 minutes/);
   });
   it('two creations at the same instant by one visitor: exactly one wins', async () => {
     const f = await fresh();
@@ -311,6 +329,15 @@ describe('the visitor\'s real address behind Caddy', () => {
     expect(a.slice(0, 5)).toEqual([200, 200, 200, 200, 200]);
     expect(a.slice(5)).toEqual([429, 429]);
     expect(run('198.51.100.2')).toBe(200);
+    // the time given is the time it really opens, however often someone asked while it was shut
+    let said = '';
+    const ask = () => { let code = 200; requestLimit({ ip: '198.51.100.1' } as any, { setHeader(_k: string, v: string) { said = v; }, status(c: number) { code = c; return this; }, json() {} } as any, () => {}); return code; };
+    vi.setSystemTime(Date.now() + 40_000);
+    expect([ask(), said]).toEqual([429, '20']);
+    vi.setSystemTime(Date.now() + 19_000);
+    expect(ask()).toBe(429);
+    vi.setSystemTime(Date.now() + 1_000);
+    expect(ask()).toBe(200);
   });
 });
 

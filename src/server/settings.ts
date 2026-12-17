@@ -9,7 +9,7 @@ const DEFAULTS = {
   answer_ms: 5 * 60_000,      // how long a customer has to answer "I'm here", counted from the tap (or until the bond period ends, if later)
   guest_limits: 1,            // 0 turns the per-visitor and per-address limits off; only the operator's own checks do that
   visitor_active_max: 1,      // active bonds per visitor
-  visitor_daily_max: 5,       // jobs per visitor in 24 hours
+  visitor_daily_max: 20,      // jobs per visitor in 24 hours
   ip_active_max: 8,           // active bonds per network address (mobile networks share one address between many people)
   ip_daily_max: 20,           // jobs per network address in 24 hours
   ip_requests_per_minute: 300,// API requests per network address; one open page uses 60

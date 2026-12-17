@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api } from './api';
+import { api, atLocalTime } from './api';
 import { TestNotice } from './Slices';
 import { TECH_KEY, WINDOW_CHOICES } from './share';
 
@@ -42,7 +42,7 @@ export function Create() {
       try { localStorage.setItem(TECH_KEY, JSON.stringify({ token: r.techToken })); } catch { /* private mode */ }
       location.href = `/t/${r.techToken}`;
     } catch (err) {
-      setError((err as Error).message);
+      setError((err as Error).message + atLocalTime((err as { retryAfter?: number }).retryAfter));
       setBusy(false);
     }
   }

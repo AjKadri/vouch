@@ -8,7 +8,7 @@ export async function api<T = any>(path: string, body?: unknown): Promise<T> {
     credentials: 'same-origin',
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data.error ?? `Request failed (${res.status})`), { retryAfter: data.retryAfterSeconds as number | undefined });
   return data as T;
 }
 
@@ -39,6 +39,14 @@ export function usePoll<T extends { serverNow?: number }>(path: string, tick = 0
     return () => { stop = true; clearInterval(a); clearInterval(b); };
   }, [path, tick]);
   return { data, error, now: () => Date.now() + offset.current, reload: () => reload.current() };
+}
+
+/** " That is today at 14:05." on this device's own clock, for a wait of a minute or more that the server is sure of. */
+export function atLocalTime(retryAfter: number | undefined, from = new Date()): string {
+  if (!retryAfter || retryAfter < 60) return '';
+  const at = new Date(Math.ceil((from.getTime() + retryAfter * 1000) / 60_000) * 60_000); // the next whole minute, never earlier
+  const day = at.toDateString() === from.toDateString() ? 'today' : 'tomorrow';
+  return ` That is ${day} at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`;
 }
 
 export const fmtClock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });

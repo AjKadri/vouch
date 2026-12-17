@@ -111,6 +111,8 @@ const more: [string, string][] = [
   ['late_status', 'TEXT'], ['late_delta_ms', 'INTEGER'], ['late_asked_at', 'INTEGER'], ['orig_closes_at', 'INTEGER'],
   // Wrong arrival codes on this job, ever, and when the last attempt was made once guessing was slowed. Kept here so a restart doesn't reset them.
   ['code_fails', 'INTEGER NOT NULL DEFAULT 0'], ['code_slow_at', 'INTEGER'],
+  // Who closed an offer nobody had accepted ('tech' or 'customer'), so each page can say what really happened.
+  ['ended_by', 'TEXT'],
 ];
 for (const [name, type] of more) if (!jobColumns.includes(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
 // The alert service's own id for a message it accepted: proof it holds it. Whether a phone showed it is not something Vouch can know.

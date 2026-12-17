@@ -6,7 +6,7 @@ import * as fiber from './fiber.js';
 import { fundsLow, maintain } from './funds.js';
 import * as settings from './settings.js';
 import { raiseAlert } from './alerts.js';
-import { checkGuestLimits } from './limits.js';
+import { checkGuestLimits, inWords } from './limits.js';
 
 export class UserError extends Error {
   /** `retryAfter` is in seconds, for a refusal that says when to try again. */
@@ -25,7 +25,7 @@ type Job = {
   arrived_at: number | null; ended_at: number | null; downtime_ms: number; offer_ttl_ms: number | null;
   paused_at: number | null; paused_due: number | null; paused_late_ms: number | null; answer_by: number | null; pause_used: number; not_here_at: number | null;
   late_status: string | null; late_delta_ms: number | null; late_asked_at: number | null; orig_closes_at: number | null;
-  code_fails: number; code_slow_at: number | null;
+  code_fails: number; code_slow_at: number | null; ended_by: string | null;
 };
 type Slice = { job_id: string; n: number; hash: string; preimage: string; channel: string; state: string; lost: number };
 
@@ -115,7 +115,7 @@ export async function createJob(input: CreateInput, origin?: Origin): Promise<{ 
   const slices: { n: number; hash: string; preimage: string }[] = [];
   for (let n = 1; n <= SLICES; n++) slices.push({ n, ...fiber.makeSecret() });
   const channel = tx(() => {
-    if (origin) checkGuestLimits(origin.visitor, origin.ipHash, t0, (status, msg) => { throw new UserError(status, msg); });
+    if (origin) checkGuestLimits<Job>(origin.visitor, origin.ipHash, t0, freeBy, (status, msg, retryAfter) => { throw new UserError(status, msg, retryAfter); });
     const used = new Map<string, number>();
     for (const r of db.prepare("SELECT channel, COUNT(*) c FROM slices WHERE state IN ('locking','held','paying','returning') GROUP BY channel").all() as any[])
       used.set(r.channel, r.c);
@@ -132,7 +132,7 @@ export async function createJob(input: CreateInput, origin?: Origin): Promise<{ 
     ledger(id, 'tech', -BOND_CKB, 'bond locked');
     return ch;
   });
-  if (!channel) throw new UserError(503, 'Vouch is full right now: every channel is holding as many bonds as it safely can. Try again in a few minutes.');
+  if (!channel) throw new UserError(503, `Vouch is full right now: every channel is holding as many bonds as it safely can. ${fullUntil()}`);
 
   lockingNow.add(id); // the sweep must not abandon a job this call is still locking
   try {
@@ -175,6 +175,22 @@ function offerExpiresAt(job: Job): number {
   return job.window_kind === 'fixed' && job.closes_at ? Math.min(t, job.closes_at) : t;
 }
 
+/** The latest a job's bond should be back if nothing changes it (a moved time or an "I'm here" tap can push it later). */
+function freeBy(job: Job): number {
+  if (job.state === 'locking') return job.created_at + 120_000;
+  if (job.state === 'offered') return offerExpiresAt(job);
+  const limit = job.created_at + config.maxJobMs;
+  if (job.state === 'paused') return Math.min(job.answer_by!, limit);
+  if (job.state === 'accepted' || job.state === 'late') return Math.min(job.closes_at! + bondPeriodMs(INTERVAL_MS[job.pay_every]), limit);
+  return now();
+}
+/** When every channel is full: roughly when the first bond should come free. */
+function fullUntil(): string {
+  const jobs = db.prepare("SELECT * FROM jobs WHERE state IN ('locking','offered','accepted','late','paused','returning')").all() as Job[];
+  if (!jobs.length) return 'Try again in a few minutes.';
+  return `A place should open within ${inWords(Math.max(0, Math.min(...jobs.map(freeBy)) - now()) + 10_000)} if nothing changes.`;
+}
+
 // ───────────────────────── customer ─────────────────────────
 function custMatches(job: Job, secret: string | undefined): boolean {
   if (!job.cust_token_hash || !secret) return false;
@@ -208,7 +224,7 @@ export function decline(id: string, custSecret: string | undefined): void {
   const job = q.job(id);
   if (!job) throw new UserError(404, 'No such job.');
   if (job.state === 'offered') {
-    finalize(id, 'declined', 0);
+    closeOffer(id, 'customer');
   } else if (LIVE.includes(job.state)) {
     if (custMatches(job, custSecret)) throw new UserError(409, 'This job is accepted. To end it, use "Cancel this job".');
     throw new UserError(403, NOT_YOURS);
@@ -225,7 +241,16 @@ export function withdraw(techToken: string): void {
   const job = q.jobByToken(techToken);
   if (!job) throw new UserError(404, 'No such job.');
   if (job.state !== 'offered') throw new UserError(409, job.state === 'locking' ? 'The bond is still being locked.' : LIVE.includes(job.state) ? 'The customer has already accepted this job, so it can no longer be taken back.' : 'This job has already finished.');
-  if (!finalize(job.id, 'declined', 0)) throw new UserError(409, 'The customer accepted at the same moment, so this job can no longer be taken back.');
+  if (!closeOffer(job.id, 'tech')) throw new UserError(409, 'The customer accepted at the same moment, so this job can no longer be taken back.');
+}
+
+/** Ends an offer nobody has accepted, and records who ended it. */
+function closeOffer(id: string, by: 'tech' | 'customer'): boolean {
+  return tx(() => {
+    if (!finalizeIn(id, 'declined', 0, null, ['offered'])) return false;
+    db.prepare('UPDATE jobs SET ended_by = ? WHERE id = ?').run(by, id);
+    return true;
+  });
 }
 
 /**
@@ -273,7 +298,10 @@ export function arrive(techToken: string, code: string): { result: string } {
   if (!first) throw new UserError(404, 'No such job.');
   const t = now();
   const recent = (failedCodes.get(first.id) ?? []).filter((x) => t - x < 60_000);
-  if (recent.length >= 8) throw new UserError(429, 'Too many wrong codes. Wait a minute and try again.', 60);
+  if (recent.length >= 8) {
+    const wait = Math.max(1, Math.ceil((recent[recent.length - 8] + 60_000 - t) / 1000));
+    throw new UserError(429, `Too many wrong codes. Try again in ${inWords(wait * 1000)}.`, wait);
+  }
   const typed = clean(code, 12);
   const out = tx(() => {
     const job = q.job(first.id)!;
@@ -449,7 +477,7 @@ function summary(job: Job, slices: ReturnType<typeof sliceView>) {
     id: job.id, state: job.state, result: job.result, techName: job.tech_name, customerName: job.customer_name,
     payEvery: job.pay_every, payEveryLabel: job.pay_every === 'minute' ? 'every minute' : 'every 10 seconds',
     windowKind: job.window_kind, windowMinutes: job.window_minutes,
-    closesAt: job.closes_at, acceptedAt: job.accepted_at, arrivedAt: job.arrived_at, serverNow: t,
+    closesAt: job.closes_at, offeredAt: job.offered_at, acceptedAt: job.accepted_at, arrivedAt: job.arrived_at, endedBy: job.ended_by, serverNow: t,
     bond: BOND_CKB, due: paused ? job.paused_due : slicesDue(lateMs, every), downtimeMs: job.downtime_ms, payCount: job.pay_count,
     pausedAt: job.paused_at, answerBy: paused ? job.answer_by : null, pauseUsed: job.pause_used === 1, notHereAt: job.not_here_at,
     lateRequest: lateView(job, t),
@@ -477,7 +505,9 @@ export function customerView(id: string, custSecret: string | undefined) {
   if (!mine) {
     // Someone without the accepting browser's cookie: no code, no live detail.
     const active = LIVE.includes(job.state);
-    return { id: job.id, state: active ? 'accepted_elsewhere' : job.state, result: job.result, techName: job.tech_name, viewer: 'other' as const, serverNow: now() };
+    // Once an offer nobody accepted has closed, whoever holds the link is told what happened. An accepted job's outcome is not.
+    const closed = !active && !job.accepted_at ? { endedBy: job.ended_by, offeredAt: job.offered_at } : {};
+    return { id: job.id, state: active ? 'accepted_elsewhere' : job.state, result: job.accepted_at ? null : job.result, acceptedAt: job.accepted_at, ...closed, techName: job.tech_name, viewer: 'other' as const, serverNow: now() };
   }
   const active = LIVE.includes(job.state);
   const t = now();

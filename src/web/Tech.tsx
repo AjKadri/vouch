@@ -1,24 +1,14 @@
 import { useEffect, useState } from 'react';
 import { api, fmtClock, fmtDur, usePoll } from './api';
 import { Slices, TestNotice, type SliceV } from './Slices';
+import { techEnding, type Ending } from './endings';
 import { copyText, shareMessage, shareMode, whatsappUrl, whatsappWebUrl, TECH_KEY } from './share';
 
 type LateReq = { status: string; askedAt: number; moveMs: number; originalClosesAt: number; newClosesAt: number | null } | null;
-type TechJob = {
-  id: string; state: string; result: string | null; techName: string; customerName: string; payEveryLabel: string; windowKind: string; windowMinutes: number | null;
+type TechJob = Ending & {
+  id: string; state: string; techName: string; customerName: string; payEveryLabel: string; windowKind: string; windowMinutes: number | null;
   closesAt: number | null; arrivedAt: number | null; serverNow: number; paid: number; returned: number; lost: number; due: number; slices: SliceV[]; customerPath: string;
   pausedAt: number | null; answerBy: number | null; pauseUsed: boolean; notHereAt: number | null; lateRequest: LateReq;
-};
-
-// No amounts here: the numbers are shown below, from the ledger.
-const RESULT: Record<string, string> = {
-  on_time: 'You arrived on time. The whole bond came back to you.',
-  late: 'You arrived late. The customer was paid for the time they waited and the rest came back to you.',
-  no_show: 'All 10 slices were due and you had not arrived, so this is a no-show.',
-  unconfirmed: 'You said you were there and the customer did not answer in time. What was due when you tapped "I\'m here" was paid and the rest came back to you.',
-  cancelled: 'Cancelled by the customer. What had fallen due by then was paid to them and the rest came back to you.',
-  declined: 'This offer was closed before anyone accepted it. Nothing was paid.',
-  expired: 'This job ended before you arrived, or its bond could not be held. What was paid and what came back is shown below.',
 };
 
 export function Tech({ token }: { token: string }) {
@@ -82,7 +72,8 @@ export function Tech({ token }: { token: string }) {
           <p className="muted" role="status">
             {copied === 'failed' ? 'Your browser would not copy. Press and hold the message below to copy it.' :
               mode === 'web' ? 'This opens WhatsApp Web with the message filled in: choose the customer there. If it does not open, tap Copy message and paste it into WhatsApp.' :
-              'This opens your phone\'s share menu: choose WhatsApp, then the customer. If WhatsApp does not show, tap Copy message and paste it.'}
+              mode === 'phone-menu' ? 'This opens your phone\'s share menu: choose WhatsApp, then the customer. If WhatsApp is not listed, or opens without the message, tap Copy message and paste it there.' :
+              'This opens WhatsApp. If it opens without the message, tap Copy message and paste it there.'}
           </p>
           <textarea readOnly className="msg" value={text} rows={5} onFocus={(e) => e.target.select()} aria-label="The message for the customer" />
           <div className="link" style={{ marginTop: 8 }}>
@@ -110,7 +101,7 @@ export function Tech({ token }: { token: string }) {
             <>Arrive by <b>{fmtClock(j.closesAt)}</b><div className="big">{fmtDur(j.closesAt - t)}</div></>
           ) : (
             <>You're late by<div className="big">{fmtDur(lateMs)}</div>
-              <span className="badge late">{Math.min(10, j.due)} of 10 slices due · {j.paid} paid</span></>
+              <span className="badge late">{Math.min(10, j.due)} of 10 slices due · {j.paid} CKB paid to {j.customerName}</span></>
           )}
           {j.notHereAt && j.state !== 'paused' && <div className="warn" role="status"><b>{j.customerName} said you're not there.</b> The clock is running again and the time you missed has been counted. You can still confirm with their code.</div>}
           <form onSubmit={arrive}>
@@ -163,19 +154,19 @@ export function Tech({ token }: { token: string }) {
       {(j.state === 'returning' || j.state === 'done') && (
         <div className="card">
           <span className={`badge ${j.state === 'done' ? 'done' : ''}`}>{j.state === 'done' ? 'Finished' : 'Settling'}</span>
-          <p>{j.result ? RESULT[j.result] : ''}</p>
-          <p><b>{j.paid}</b> CKB paid to the customer · <b>{j.returned}</b> CKB returned to you</p>
+          <p>{techEnding(j, j.customerName)}</p>
+          <p><b>{j.paid} CKB</b> paid to {j.customerName} · <b>{j.returned} CKB</b> returned to you</p>
         </div>
       )}
 
       {j.lost > 0 && (
         <div className="warn" role="status">
-          <b>{j.lost === 1 ? 'One slice' : `${j.lost} slices`} the customer was owed could not be paid.</b> The lock behind {j.lost === 1 ? 'it' : 'them'} was gone, so {j.lost === 1 ? 'it was' : 'they were'} returned to you instead and the customer was told. Vouch has been alerted and will look into it.
+          <b>{j.lost === 1 ? 'One slice' : `${j.lost} slices`} {j.customerName} was owed could not be paid.</b> The lock behind {j.lost === 1 ? 'it' : 'them'} was gone, so {j.lost === 1 ? 'it was' : 'they were'} returned to you instead and {j.customerName} was told. Vouch has been alerted and will look into it.
         </div>
       )}
 
       <h2>The bond</h2>
-      <Slices slices={j.slices} />
+      <Slices slices={j.slices} paidTo={j.customerName} returnedTo="you" />
       <details><summary className="muted">Lock hashes</summary>{j.slices.map((s) => <div key={s.n} className="mono">{s.n}. {s.hash}</div>)}</details>
 
       <p className="muted" style={{ marginTop: 24 }}>

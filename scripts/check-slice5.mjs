@@ -1,6 +1,6 @@
 // Slice 5 check, on the real server and the real nodes, through an SSH tunnel (the nodes' ports are closed to the internet).
 // NOT RUN YET: it needs the owner's go-ahead, because it makes real testnet payments, pauses nothing for others but fills
-// channels for about ten minutes, and restarts vouch-app once (to prove the slow-guessing count survives a restart).
+// channels for about seven minutes, and restarts vouch-app once (to prove the slow-guessing count survives a restart).
 //
 // Run it only when nobody is using the app. It refuses to start if anything is held or unfinished, touches only jobs it creates
 // (each carries a per-run name tag), turns the per-visitor limits off for its own run, shortens the customer's answer time to 20 s
@@ -11,7 +11,7 @@
 // Jobs are short: a 1-minute window and pay every 10 seconds, so one slice falls due every 10 s after the window closes.
 // Times below are "late" = seconds after the window closed, on the SERVER's clock.
 import { randomBytes } from 'node:crypto';
-import { startTunnel, sleep, ssh, db, setSetting, restoreSettings, limitsOff, limitsBack, rpcOn, readNode, Browser, cleanupStuck } from './lib.mjs';
+import { startTunnel, sleep, ssh, db, dbAsync, setSetting, restoreSettings, limitsOff, limitsBack, rpcOn, readNode, Browser, cleanupStuck } from './lib.mjs';
 
 const P = { app: 31500, tech: 31527, cust: 31537 };
 startTunnel(P);
@@ -79,11 +79,11 @@ async function truth(hashes) {
   const c = (a, k) => a.filter((x) => x === k).length;
   return { paid: c(inv, 'Paid'), cancelled: c(inv, 'Cancelled'), held: c(inv, 'Received'), success: c(pay, 'Success'), failed: c(pay, 'Failed') };
 }
-const ledgerOf = (J) => Object.fromEntries(db('SELECT party, SUM(delta) AS t FROM ledger WHERE job_id = ? GROUP BY party', [J.id]).map((x) => [x.party, x.t]));
+const ledgerOf = async (J) => Object.fromEntries((await dbAsync('SELECT party, SUM(delta) AS t FROM ledger WHERE job_id = ? GROUP BY party', [J.id])).map((x) => [x.party, x.t]));
 /** A finished job: result, paid, returned, ledger and both nodes all agree. */
 async function settled(name, J, want) {
   const v = await done(J);
-  const n = await truth(J.hashes), l = ledgerOf(J);
+  const n = await truth(J.hashes), l = await ledgerOf(J);
   const ok = v.result === want.result && v.paid === want.paid && v.returned === 10 - want.paid
     && n.paid === want.paid && n.success === want.paid && n.held === 0 && n.cancelled === 10 - want.paid
     && (l.customer ?? 0) === want.paid && l.tech === 10 - want.paid;
@@ -111,18 +111,21 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
   limitsOff();
   setSetting('answer_ms', 20_000);
   let strangers = 0;
-  setInterval(() => {
+  setInterval(async () => {
     try {
-      const other = db("SELECT id FROM jobs WHERE state != 'done' AND tech_name != ?", [TAG]);
+      const other = await dbAsync("SELECT id FROM jobs WHERE state != 'done' AND tech_name != ?", [TAG]);
       strangers = other.length ? strangers + 1 : 0;
       if (strangers >= 2) { console.error(`ABORTING: another user's job appeared (${other[0].id}). Ending only this run's own jobs.`); abort(4); }
     } catch {}
   }, 15_000).unref();
   expect('start: nothing locked on either node, the app holds nothing', true, `${total0} CKB in total`);
 
-  // ═════════ A. "I'm here" and slow guessing (concurrent) ═════════
+  // Phases A and B and the 20 wrong guesses of D run side by side (11 bonds); then C; then D's restart, alone.
+  let A = {}, B = {}, D = {}, fails = 0;
+  // ═════════ A. "I'm here" ═════════
+  const phaseA = async () => {
   console.log("\n== A. \"I'm here\"");
-  const A = { yes: await mk(), notHere: await mk(), unconf: await mk(), minute: await mk({ payEvery: 'minute' }) };
+  A = { yes: await mk(), notHere: await mk(), unconf: await mk(), minute: await mk({ payEvery: 'minute' }) };
   await go(Object.values(A));
   await Promise.all([
     (async () => { // tap at 0:25, yes at 0:50: the 2 due at the tap are paid, nothing is charged between
@@ -176,9 +179,12 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
     })(),
   ]);
 
+  };
+
   // ═════════ B. Running late ═════════
+  const phaseB = async () => {
   console.log('\n== B. Running late (1-minute window, pay every 10 s; the smallest move is 1 minute)');
-  const B = { move: await mk(), after: await mk(), refuse: await mk(), silent: await mk(), edge: await mk() };
+  B = { move: await mk(), after: await mk(), refuse: await mk(), silent: await mk(), edge: await mk() };
   await go(Object.values(B));
   await Promise.all([
     (async () => { // accepted; arrive 30 s after the original time: on time. Expiry unchanged.
@@ -264,6 +270,29 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
     await settled('12-hour job cancelled: 0 paid, 10 returned', J, { result: 'cancelled', paid: 0 });
   }
 
+  {
+    const J = await mk();
+    await post(J, 'tech', 'withdraw');
+    const seenByCustomer = (await api(J.cust, `/api/c/${J.id}`)).json;
+    expect('an offer taken back tells whoever holds the link that the technician took it back', seenByCustomer.result === 'declined' && seenByCustomer.endedBy === 'tech' && !seenByCustomer.acceptedAt, `${seenByCustomer.result}/${seenByCustomer.endedBy}`);
+    await done(J);
+  }
+  };
+
+  // ═════════ D (first part). Twenty wrong codes over several minutes ═════════
+  const guessing = async () => {
+    D = { slow: await mk({ window: { kind: 'relative', minutes: 15 } }), other: await mk({ window: { kind: 'relative', minutes: 15 } }) };
+    await go(Object.values(D));
+    const J = D.slow;
+    for (let i = 0; i < 20; i++) {
+      const r = await post(J, 'tech', 'arrive', { code: wrongCode(await code(J)) });
+      if (r.status === 400) fails++;
+      await sleep(9_000); // 6-7 a minute: the 8-a-minute rule never trips
+    }
+  };
+
+  await Promise.all([phaseA(), phaseB(), guessing()]);
+
   // ═════════ C. The customer cancels ═════════
   console.log('\n== C. The customer cancels');
   const C = { early: await mk(), asked: await mk(), after: await mk(), tap: await mk(), dbl: await mk(), arrived: await mk(), forge: await mk(), race: [await mk(), await mk(), await mk()] };
@@ -302,7 +331,8 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
     (async () => {
       const J = C.dbl;
       const rs = await Promise.all([post(J, 'cust', 'cancel'), post(J, 'cust', 'cancel'), post(J, 'cust', 'cancel')]);
-      expect('three taps at once give one result', rs.every((r) => r.status === 200 && r.json.result === 'cancelled') && db('SELECT COUNT(*) AS c FROM ledger WHERE job_id = ? AND reason LIKE ?', [J.id, '%returned'])[0].c === 10);
+      await done(J);
+      expect('three taps at once give one result', rs.every((r) => r.status === 200 && r.json.result === 'cancelled') && (await dbAsync('SELECT COUNT(*) AS c FROM ledger WHERE job_id = ? AND reason LIKE ?', [J.id, '%returned']))[0].c === 10);
       await settled('triple-tap cancel: 10 returned once, 0 paid', J, { result: 'cancelled', paid: 0 });
     })(),
     (async () => {
@@ -318,12 +348,12 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
       const J = C.forge;
       const forged = new Browser(BASE); forged.jar[`vc_${J.id}`] = 'not-the-secret'; forged.role = 'other';
       const bad = async (state) => {
-        const before = JSON.stringify(db('SELECT * FROM jobs WHERE id = ?', [J.id]));
+        const before = JSON.stringify(await dbAsync('SELECT * FROM jobs WHERE id = ?', [J.id]));
         const codes = [];
         for (const who of [J.tech, J.stranger, forged]) {
           for (const [p, b] of [['cancel', {}], ['decline', {}], ['confirm', { answer: 'yes' }], ['confirm', { answer: 'not_here' }], ['late', { accept: true }]]) codes.push((await api(who, `/api/c/${J.id}/${p}`, b)).status);
         }
-        const same = JSON.stringify(db('SELECT * FROM jobs WHERE id = ?', [J.id])) === before;
+        const same = JSON.stringify(await dbAsync('SELECT * FROM jobs WHERE id = ?', [J.id])) === before;
         expect(`from a browser that didn't accept, every cancel/decline/answer is refused (403) and the ${state} job is unchanged`, codes.every((c) => c === 403) && same, codes.join(','));
       };
       await bad('accepted');
@@ -342,46 +372,35 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
       else if (i === 1) { await post(J, 'tech', 'here'); await Promise.all([post(J, 'cust', 'cancel'), post(J, 'cust', 'confirm', { answer: 'not_here' })]); }
       else await post(J, 'cust', 'cancel');
       const v = await done(J);
-      const n = await truth(J.hashes), l = ledgerOf(J);
+      const n = await truth(J.hashes), l = await ledgerOf(J);
       expect(`race ${i + 1} (${['cancel vs arrival code', 'cancel vs "not here"', 'cancel at a due slice'][i]}): exactly one final result, paid + returned = 10, nodes and ledger agree`,
         ['cancelled', 'late'].includes(v.result) && v.paid + v.returned === 10 && n.paid === v.paid && n.held === 0 && (l.customer ?? 0) === v.paid && l.tech === 10 - v.paid, `result ${v.result}, paid ${v.paid}`);
     }),
   ]);
 
-  let D = {};
-  // ═════════ D. Slow guessing of the arrival code, and a restart (alone: the restart must not touch other jobs) ═════════
+  // ═════════ D (second part). The slowdown and a restart, alone: the restart must not touch other jobs ═════════
   console.log('\n== D. The arrival code cannot be guessed quickly, and the count survives a restart');
   {
-    D = { slow: await mk({ window: { kind: 'relative', minutes: 15 } }), other: await mk({ window: { kind: 'relative', minutes: 15 } }) };
-    await go(Object.values(D));
-    {
-      const J = D.slow, O = D.other;
-      let fails = 0;
-      for (let i = 0; i < 20; i++) {
-        const r = await post(J, 'tech', 'arrive', { code: wrongCode(await code(J)) });
-        if (r.status === 400) fails++;
-        await sleep(9_000); // 6-7 a minute: the 8-a-minute rule never trips
-      }
-      expect('20 wrong codes over several minutes were each answered 400', fails === 20, `${fails}`);
-      const dbFails = db('SELECT code_fails AS c FROM jobs WHERE id = ?', [J.id])[0].c;
-      expect('the app saved the count in its database', dbFails === 20, `${dbFails}`);
-      const r21 = await post(J, 'tech', 'arrive', { code: wrongCode(await code(J)) });
-      expect('the 21st attempt gets one go (400, wrong)', r21.status === 400);
-      const r22 = await post(J, 'tech', 'arrive', { code: await code(J) });
-      expect('the 22nd in that minute is refused (429), even with the right code, and says when to try again', r22.status === 429 && Number(r22.json.retryAfterSeconds) > 0 && /try again in \d+ second/.test(r22.json.error), `${r22.status} ${r22.json.error}`);
-      log('restarting vouch-app (its own unit only) to prove the slowdown survives a restart');
-      ssh('systemctl restart vouch-app');
-      await waitFor(async () => { try { return (await fetch(`${BASE}/api/health`, { headers: { connection: 'close' } })).ok; } catch { return false; } }, 'app back', 60_000, 1000);
-      const r23 = await post(J, 'tech', 'arrive', { code: await code(J) });
-      expect('after the restart it is still one attempt a minute (429)', r23.status === 429, `${r23.status}`);
-      const other = await post(O, 'tech', 'arrive', { code: await code(O) });
-      expect("another job's right code works at once during the slowdown", other.status === 200 && other.json.result === 'on_time');
-      await sleep(61_000);
-      const ok = await post(J, 'tech', 'arrive', { code: await code(J) });
-      expect('the right code works at the next allowed attempt', ok.status === 200);
-      await settled('the slowed job ended on time with all 10 returned', J, { result: 'on_time', paid: 0 });
-      await settled("the other job ended on time with all 10 returned", O, { result: 'on_time', paid: 0 });
-    }
+    const J = D.slow, O = D.other;
+    expect('20 wrong codes over several minutes were each answered 400', fails === 20, `${fails}`);
+    const dbFails = (await dbAsync('SELECT code_fails AS c FROM jobs WHERE id = ?', [J.id]))[0].c;
+    expect('the app saved the count in its database', dbFails === 20, `${dbFails}`);
+    const r21 = await post(J, 'tech', 'arrive', { code: wrongCode(await code(J)) });
+    expect('the 21st attempt gets one go (400, wrong)', r21.status === 400);
+    const r22 = await post(J, 'tech', 'arrive', { code: await code(J) });
+    expect('the 22nd in that minute is refused (429), even with the right code, and says when to try again', r22.status === 429 && Number(r22.json.retryAfterSeconds) > 0 && /[Tt]ry again in \d+ second/.test(r22.json.error), `${r22.status} ${r22.json.error}`);
+    log('restarting vouch-app (its own unit only) to prove the slowdown survives a restart');
+    ssh('systemctl restart vouch-app');
+    await waitFor(async () => { try { return (await fetch(`${BASE}/api/health`, { headers: { connection: 'close' } })).ok; } catch { return false; } }, 'app back', 60_000, 1000);
+    const r23 = await post(J, 'tech', 'arrive', { code: await code(J) });
+    expect('after the restart it is still one attempt a minute (429)', r23.status === 429, `${r23.status}`);
+    const other = await post(O, 'tech', 'arrive', { code: await code(O) });
+    expect("another job's right code works at once during the slowdown", other.status === 200 && other.json.result === 'on_time');
+    await sleep(61_000);
+    const ok = await post(J, 'tech', 'arrive', { code: await code(J) });
+    expect('the right code works at the next allowed attempt', ok.status === 200);
+    await settled('the slowed job ended on time with all 10 returned', J, { result: 'on_time', paid: 0 });
+    await settled("the other job ended on time with all 10 returned", O, { result: 'on_time', paid: 0 });
   }
 
   // ═════════ end ═════════

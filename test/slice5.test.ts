@@ -611,7 +611,7 @@ describe('slow guessing of the arrival code', () => {
     const f = await fresh();
     const a = await acceptedJob(f, min15);
     for (let i = 0; i < 8; i++) expect(await status(() => f.jobs.arrive(a.techToken, wrong(a)))).toBe(400);
-    expect(await status(() => f.jobs.arrive(a.techToken, a.code()))).toBe(429);
+    expect(() => f.jobs.arrive(a.techToken, a.code())).toThrow('Too many wrong codes. Try again in 1 minute.');
     expect(f.job(a.id).code_fails).toBe(8); // refused attempts are not counted as wrong guesses
     vi.setSystemTime(Date.now() + 61 * S);
     expect(f.jobs.arrive(a.techToken, a.code())).toEqual({ result: 'on_time' });

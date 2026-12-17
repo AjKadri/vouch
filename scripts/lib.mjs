@@ -19,17 +19,31 @@ export function ssh(cmd, input) {
   return r.stdout;
 }
 
-/** Run SQL against the app's database as the vouch user, so the database files keep their owner. */
-export function db(sql, params = []) {
-  const script = `
+const AS_VOUCH = 'runuser -u vouch -- node --disable-warning=ExperimentalWarning -';
+const dbScript = (sql, params) => `
 const { DatabaseSync } = require('node:sqlite');
 const d = new DatabaseSync('/opt/vouch/app/data/vouch.db', { timeout: 5000 });
 const st = d.prepare(${JSON.stringify(sql)});
 const p = ${JSON.stringify(params)};
 const out = /^\\s*select/i.test(${JSON.stringify(sql)}) ? st.all(...p) : (st.run(...p), []);
 console.log(JSON.stringify(out));`;
-  const out = ssh('runuser -u vouch -- node --disable-warning=ExperimentalWarning -', script);
-  return JSON.parse(out.trim().split('\n').pop());
+const lastLine = (out) => JSON.parse(out.trim().split('\n').pop());
+
+/** Run SQL against the app's database as the vouch user, so the database files keep their owner. */
+export function db(sql, params = []) {
+  return lastLine(ssh(AS_VOUCH, dbScript(sql, params)));
+}
+/** The same without freezing the caller: an SSH call takes over a second, which matters to a check that is timing things. */
+export function dbAsync(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('ssh', [HOST, AS_VOUCH]);
+    let out = '', err = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (err += d));
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 ? resolve(lastLine(out)) : reject(new Error(`database query failed (${code}): ${err}`))));
+    p.stdin.end(dbScript(sql, params));
+  });
 }
 // Settings are global to the app. The checks change only the ones they name, remember what each held before,
 // and put exactly those back, so a real operator setting (such as the alert address) is never wiped.

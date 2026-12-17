@@ -1,14 +1,16 @@
 export type SliceV = { n: number; state: string; hash: string; lost?: boolean };
 
-export function Slices({ slices }: { slices: SliceV[] }) {
+/** `paidTo` and `returnedTo` name the two sides as the reader knows them: "you" for whoever is reading. */
+export function Slices({ slices, paidTo, returnedTo }: { slices: SliceV[]; paidTo: string; returnedTo: string }) {
+  const title = (s: SliceV) =>
+    s.lost ? "couldn't be paid: its lock was gone" : s.state === 'paying' ? 'sending: paid once the payment is confirmed' :
+    s.state === 'paid' ? `paid to ${paidTo}` : s.state === 'returned' ? `returned to ${returnedTo}` : s.state === 'returning' ? 'returning' : 'locked';
   return (
     <>
       <div className="slices">
-        {slices.map((s) => (
-          <div key={s.n} className={`slice ${s.lost ? 'lost' : s.state}`} title={s.lost ? "couldn't be paid: its lock was gone" : s.state === 'paying' ? 'sending: paid once the payment is confirmed' : s.state === 'returning' ? 'returning' : s.state}>{s.n}</div>
-        ))}
+        {slices.map((s) => <div key={s.n} className={`slice ${s.lost ? 'lost' : s.state}`} title={title(s)}>{s.n}</div>)}
       </div>
-      <div className="legend">Grey: locked. Red: paid to the customer. Green: returned to the technician. Yellow: moving. Striped: couldn't be paid.</div>
+      <div className="legend">Grey: locked. Red: paid to {paidTo}. Green: returned to {returnedTo}. Yellow: moving. Striped: couldn't be paid.</div>
     </>
   );
 }

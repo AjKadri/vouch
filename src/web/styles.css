@@ -1,0 +1,30 @@
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px/1.5 system-ui, sans-serif; color: #1a1a1a; background: #fafaf8; }
+main { max-width: 640px; margin: 0 auto; padding: 20px 16px 60px; }
+h1 { font-size: 26px; margin: 0 0 4px; }
+h2 { font-size: 18px; margin: 24px 0 8px; }
+.sub { color: #555; margin: 0 0 20px; }
+.notice { background: #fff7e0; border: 1px solid #e8d48a; padding: 8px 12px; border-radius: 6px; font-size: 14px; margin: 12px 0; }
+.card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 14px 16px; margin: 12px 0; }
+label { display: block; font-weight: 600; margin: 14px 0 4px; }
+input[type=text], input[type=time], select { width: 100%; padding: 9px 10px; font-size: 16px; border: 1px solid #bbb; border-radius: 6px; }
+.row { display: flex; gap: 16px; flex-wrap: wrap; }
+.row label.opt { font-weight: 400; margin: 4px 0; display: flex; gap: 6px; align-items: center; }
+button { font: inherit; padding: 10px 16px; border-radius: 6px; border: 1px solid #222; background: #222; color: #fff; cursor: pointer; }
+button.secondary { background: #fff; color: #222; }
+button:disabled { opacity: .5; cursor: default; }
+.error { color: #a40000; margin: 10px 0; }
+.big { font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 1px; }
+.code { font-size: 44px; letter-spacing: 6px; }
+.muted { color: #666; font-size: 14px; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; background: #eee; font-size: 13px; }
+.badge.late { background: #ffd9d9; } .badge.done { background: #d9f2dc; }
+.slices { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; margin: 8px 0; }
+.slice { text-align: center; padding: 6px 0; border-radius: 4px; font-size: 12px; background: #e6e6e6; }
+.slice.paying, .slice.returning { background: #ffe9a8; }
+.slice.paid { background: #ff9d9d; }
+.slice.returned { background: #b8e6bd; }
+.legend { font-size: 13px; color: #555; }
+code, .mono { font-family: ui-monospace, monospace; font-size: 12px; word-break: break-all; }
+.link { display: flex; gap: 8px; } .link input { flex: 1; font-family: ui-monospace, monospace; font-size: 13px; }
+details summary { cursor: pointer; }

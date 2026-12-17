@@ -1,0 +1,7 @@
+# NOT APPLIED. Going public is the one shared step in PLAN.md: add this as Vouch's own Caddy file
+# (for example /etc/caddy/vouch.caddy, imported by the main Caddyfile), then reload Caddy.
+# Replace vouch.example.com with the real hostname.
+vouch.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:18400
+}

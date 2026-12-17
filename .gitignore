@@ -24,3 +24,9 @@ secrets/
 .claude/
 .DS_Store
 node_modules/
+
+# Build output and runtime data
+dist/
+data/
+*.db
+*.db-*

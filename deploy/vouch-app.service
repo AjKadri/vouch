@@ -1,0 +1,32 @@
+[Unit]
+Description=Vouch app (Express + SQLite), talks to the two Fiber nodes on localhost
+After=vouch-tech.service vouch-cust.service
+Wants=vouch-tech.service vouch-cust.service
+StartLimitIntervalSec=0
+
+[Service]
+User=vouch
+Group=vouch
+WorkingDirectory=/opt/vouch/app
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=18400
+Environment=TECH_RPC=http://127.0.0.1:18227
+Environment=CUST_RPC=http://127.0.0.1:18327
+Environment=DB_PATH=/opt/vouch/app/data/vouch.db
+Environment=WEB_DIR=/opt/vouch/app/web
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/vouch/app/server.mjs
+Restart=always
+RestartSec=3
+MemoryAccounting=yes
+MemoryMax=250M
+MemorySwapMax=0
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/vouch/app/data
+
+[Install]
+WantedBy=multi-user.target

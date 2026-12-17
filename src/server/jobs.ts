@@ -1,0 +1,348 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { config } from './config.js';
+import { BOND_CKB, INTERVAL_MS, SLICES, slicesDue, bondPeriodMs, type PayEvery } from './clock.js';
+import { db, tx } from './db.js';
+import * as fiber from './fiber.js';
+
+export class UserError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
+
+type Job = {
+  id: string; tech_token: string; tech_name: string; customer_name: string;
+  state: string; result: string | null; pay_every: PayEvery;
+  window_kind: 'relative' | 'fixed'; window_minutes: number | null;
+  closes_at: number | null; pay_count: number | null; channel: string;
+  code_secret: string; cust_token_hash: string | null;
+  created_at: number; offered_at: number | null; accepted_at: number | null;
+  arrived_at: number | null; ended_at: number | null;
+};
+type Slice = { job_id: string; n: number; hash: string; preimage: string; channel: string; state: string };
+
+const q = {
+  job: (id: string) => db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as Job | undefined,
+  jobByToken: (t: string) => db.prepare('SELECT * FROM jobs WHERE tech_token = ?').get(t) as Job | undefined,
+  slices: (id: string) => db.prepare('SELECT * FROM slices WHERE job_id = ? ORDER BY n').all(id) as Slice[],
+};
+
+const now = () => Date.now();
+const rid = (bytes: number) => randomBytes(bytes).toString('base64url');
+const clean = (s: unknown, max: number) => String(s ?? '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, max);
+
+function setSlice(jobId: string, n: number, state: string) {
+  db.prepare('UPDATE slices SET state = ?, updated_at = ? WHERE job_id = ? AND n = ?').run(state, now(), jobId, n);
+}
+function ledger(jobId: string, party: 'tech' | 'customer', delta: number, reason: string) {
+  db.prepare('INSERT INTO ledger (job_id, party, delta, reason, at) VALUES (?,?,?,?,?)').run(jobId, party, delta, reason, now());
+}
+
+// ───────────────────────── arrival code ─────────────────────────
+const CODE_STEP_MS = 30_000;
+function codeAt(secret: string, step: number): string {
+  const mac = createHmac('sha256', secret).update(String(step)).digest();
+  return String(mac.readUInt32BE(0) % 1_000_000).padStart(6, '0');
+}
+function currentCode(secret: string, t = now()) {
+  const step = Math.floor(t / CODE_STEP_MS);
+  return { value: codeAt(secret, step), expiresAt: (step + 1) * CODE_STEP_MS };
+}
+function codeValid(secret: string, input: string, t = now()): boolean {
+  const step = Math.floor(t / CODE_STEP_MS);
+  const want = [step - 1, step, step + 1].map((s) => codeAt(secret, s));
+  return want.some((w) => w.length === input.length && timingSafeEqual(Buffer.from(w), Buffer.from(input)));
+}
+const failedCodes = new Map<string, number[]>();
+
+// ───────────────────────── create ─────────────────────────
+export type CreateInput = {
+  techName?: string; customerName?: string; payEvery?: string;
+  window?: { kind?: string; minutes?: number; at?: number };
+};
+
+export async function createJob(input: CreateInput): Promise<{ id: string; techToken: string }> {
+  const payEvery = input.payEvery as PayEvery;
+  if (payEvery !== 'minute' && payEvery !== '10s') throw new UserError(400, 'Choose whether it pays every minute or every 10 seconds.');
+  const customerName = clean(input.customerName, 60);
+  if (!customerName) throw new UserError(400, "Enter the customer's name.");
+  const techName = clean(input.techName, 60) || 'Your technician';
+  const t0 = now();
+
+  const w = input.window ?? {};
+  let closesAt: number | null = null;
+  let windowMinutes: number | null = null;
+  if (w.kind === 'relative') {
+    if (![1, 15, 30, 60].includes(Number(w.minutes))) throw new UserError(400, 'Choose a window of 1, 15, 30 or 60 minutes.');
+    windowMinutes = Number(w.minutes);
+  } else if (w.kind === 'fixed') {
+    closesAt = Number(w.at);
+    if (!Number.isFinite(closesAt) || closesAt <= t0 + 60_000) throw new UserError(400, 'Choose a time at least a minute from now.');
+    if (closesAt + bondPeriodMs(INTERVAL_MS[payEvery]) > t0 + config.maxJobMs)
+      throw new UserError(400, `That time is too far away. A job has to be able to finish within 12 hours of locking the bond, and it takes ${SLICES} intervals after the window closes to pay it out.`);
+  } else throw new UserError(400, 'Choose an arrival window.');
+
+  // Reserve a channel and the slice rows in one synchronous step, so two jobs can't take the same room.
+  const channels = await fiber.listChannels();
+  const id = rid(9), techToken = rid(24), codeSecret = rid(20);
+  const slices: { n: number; hash: string; preimage: string }[] = [];
+  for (let n = 1; n <= SLICES; n++) slices.push({ n, ...fiber.makeSecret() });
+  const channel = tx(() => {
+    const used = new Map<string, number>();
+    for (const r of db.prepare("SELECT channel, COUNT(*) c FROM slices WHERE state IN ('locking','held','paying','returning') GROUP BY channel").all() as any[])
+      used.set(r.channel, r.c);
+    const ok = channels
+      .filter((c) => c.ready && c.techLocal >= BOND_CKB + 2 && (used.get(c.outpoint) ?? 0) + SLICES <= config.maxHeldPerChannel)
+      .sort((a, b) => (used.get(a.outpoint) ?? 0) - (used.get(b.outpoint) ?? 0));
+    if (!ok.length) return null;
+    const ch = ok[0].outpoint;
+    db.prepare(`INSERT INTO jobs (id, tech_token, tech_name, customer_name, state, pay_every, window_kind, window_minutes, closes_at, channel, code_secret, created_at)
+                VALUES (?,?,?,?, 'locking', ?,?,?,?,?,?,?)`).run(id, techToken, techName, customerName, payEvery, w.kind!, windowMinutes, closesAt, ch, codeSecret, t0);
+    const ins = db.prepare("INSERT INTO slices (job_id, n, hash, preimage, channel, state, updated_at) VALUES (?,?,?,?,?, 'locking', ?)");
+    for (const s of slices) ins.run(id, s.n, s.hash, s.preimage, ch, t0);
+    ledger(id, 'tech', BOND_CKB, 'test balance');
+    ledger(id, 'tech', -BOND_CKB, 'bond locked');
+    return ch;
+  });
+  if (!channel) throw new UserError(503, 'Vouch is full right now: every channel is holding as many bonds as it safely can. Try again in a few minutes.');
+
+  try {
+    for (const s of slices) await fiber.lockSlice(s.hash, channel);
+    const deadline = now() + 30_000;
+    for (;;) {
+      const st = await Promise.all(slices.map((s) => fiber.invoiceStatus(s.hash)));
+      if (st.every((x) => x === 'Received')) break;
+      if (now() > deadline) throw new Error('not all slices reached Received');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  } catch (e) {
+    console.error(`job ${id}: locking failed: ${(e as Error).message}`);
+    tx(() => {
+      db.prepare("UPDATE jobs SET state = 'returning', result = 'expired', pay_count = 0, ended_at = ? WHERE id = ?").run(now(), id);
+      db.prepare("UPDATE slices SET state = 'returning', updated_at = ? WHERE job_id = ?").run(now(), id);
+    });
+    throw new UserError(502, "Vouch couldn't lock the bond, so nothing is held. Please try again.");
+  }
+  tx(() => {
+    db.prepare("UPDATE slices SET state = 'held', updated_at = ? WHERE job_id = ?").run(now(), id);
+    db.prepare("UPDATE jobs SET state = 'offered', offered_at = ? WHERE id = ?").run(now(), id);
+  });
+  console.log(`job ${id}: ${SLICES} slices locked (${payEvery}, ${w.kind})`);
+  return { id, techToken };
+}
+
+// ───────────────────────── customer ─────────────────────────
+function custMatches(job: Job, secret: string | undefined): boolean {
+  if (!job.cust_token_hash || !secret) return false;
+  const a = Buffer.from(createHash('sha256').update(secret).digest('hex'));
+  const b = Buffer.from(job.cust_token_hash);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function accept(id: string): string {
+  const secret = rid(24);
+  tx(() => {
+    const job = q.job(id);
+    if (!job) throw new UserError(404, 'No such job.');
+    if (job.state !== 'offered') throw new UserError(409, job.state === 'accepted' || job.state === 'late' ? 'Already accepted.' : 'This offer is no longer open.');
+    const t = now();
+    if (job.window_kind === 'fixed' && t >= job.closes_at!) throw new UserError(410, 'The arrival time has already passed.');
+    const closesAt = job.window_kind === 'relative' ? t + job.window_minutes! * 60_000 : job.closes_at!;
+    db.prepare("UPDATE jobs SET state = 'accepted', accepted_at = ?, closes_at = ?, cust_token_hash = ? WHERE id = ?")
+      .run(t, closesAt, createHash('sha256').update(secret).digest('hex'), id);
+  });
+  return secret;
+}
+
+/** The customer declines an offer, or says the acceptance on another device wasn't them. Pays nothing. */
+export function decline(id: string, custSecret: string | undefined): void {
+  const job = q.job(id);
+  if (!job) throw new UserError(404, 'No such job.');
+  if (job.state === 'offered') {
+    finalize(id, 'declined', 0);
+  } else if (job.state === 'accepted' || job.state === 'late') {
+    // "This wasn't me": only a browser that did NOT accept can cancel an accepted job.
+    if (custMatches(job, custSecret)) throw new UserError(403, 'You accepted this job. It ends when the technician arrives.');
+    finalize(id, 'declined', 0);
+  } else throw new UserError(409, 'This job has already finished.');
+}
+
+// ───────────────────────── arrival ─────────────────────────
+function finalize(id: string, result: string, payCount: number, arrivedAt: number | null = null): boolean {
+  return tx(() => {
+    const r = db.prepare(
+      "UPDATE jobs SET state = 'returning', result = ?, pay_count = ?, arrived_at = ?, ended_at = ? WHERE id = ? AND state IN ('offered','accepted','late')",
+    ).run(result, payCount, arrivedAt, now(), id);
+    return Number(r.changes) === 1;
+  });
+}
+
+export function arrive(techToken: string, code: string): { result: string } {
+  const job = q.jobByToken(techToken);
+  if (!job) throw new UserError(404, 'No such job.');
+  if (job.state !== 'accepted' && job.state !== 'late') throw new UserError(409, job.state === 'offered' ? "The customer hasn't accepted yet, so there is no code." : 'This job has already finished.');
+  const t = now();
+  const recent = (failedCodes.get(job.id) ?? []).filter((x) => t - x < 60_000);
+  if (recent.length >= 8) throw new UserError(429, 'Too many wrong codes. Wait a minute and try again.');
+  if (!codeValid(job.code_secret, clean(code, 12), t)) {
+    failedCodes.set(job.id, [...recent, t]);
+    throw new UserError(400, "That code doesn't match. Ask the customer to read the one on their screen.");
+  }
+  const due = slicesDue(t - job.closes_at!, INTERVAL_MS[job.pay_every]);
+  const result = t <= job.closes_at! ? 'on_time' : due >= SLICES ? 'no_show' : 'late';
+  if (!finalize(job.id, result, result === 'on_time' ? 0 : due, t)) throw new UserError(409, 'This job has already finished.');
+  console.log(`job ${job.id}: arrival confirmed, result ${result}, ${result === 'on_time' ? 0 : due} slices to pay`);
+  return { result };
+}
+
+// ───────────────────────── views ─────────────────────────
+function sliceView(id: string) {
+  return q.slices(id).map((s) => ({ n: s.n, state: s.state === 'locking' ? 'held' : s.state, hash: s.hash }));
+}
+function summary(job: Job, slices: ReturnType<typeof sliceView>) {
+  const t = now();
+  const every = INTERVAL_MS[job.pay_every];
+  const lateMs = job.closes_at ? Math.max(0, (job.arrived_at ?? t) - job.closes_at) : 0;
+  return {
+    id: job.id, state: job.state, result: job.result, techName: job.tech_name, customerName: job.customer_name,
+    payEvery: job.pay_every, payEveryLabel: job.pay_every === 'minute' ? 'every minute' : 'every 10 seconds',
+    windowKind: job.window_kind, windowMinutes: job.window_minutes,
+    closesAt: job.closes_at, acceptedAt: job.accepted_at, arrivedAt: job.arrived_at, serverNow: t,
+    bond: BOND_CKB, due: slicesDue(lateMs, every),
+    paid: slices.filter((s) => s.state === 'paid').length,
+    returned: slices.filter((s) => s.state === 'returned').length,
+    slices,
+  };
+}
+
+export function techView(token: string) {
+  const job = q.jobByToken(token);
+  if (!job) throw new UserError(404, 'No such job.');
+  return { ...summary(job, sliceView(job.id)), customerPath: `/c/${job.id}`, record: paymentRecord(job.id) };
+}
+
+export function customerView(id: string, custSecret: string | undefined) {
+  const job = q.job(id);
+  if (!job || job.state === 'locking') throw new UserError(404, 'No such job.');
+  const mine = custMatches(job, custSecret);
+  const slices = sliceView(job.id);
+  if (job.state === 'offered') return { ...summary(job, slices), viewer: 'visitor' as const };
+  if (!mine) {
+    // Someone without the accepting browser's cookie: no code, no live detail.
+    const active = job.state === 'accepted' || job.state === 'late';
+    return { id: job.id, state: active ? 'accepted_elsewhere' : job.state, result: job.result, techName: job.tech_name, viewer: 'other' as const, serverNow: now() };
+  }
+  const active = job.state === 'accepted' || job.state === 'late';
+  return { ...summary(job, slices), viewer: 'customer' as const, code: active ? currentCode(job.code_secret) : null };
+}
+
+export function paymentRecord(id: string) {
+  const rows = db.prepare('SELECT party, SUM(delta) AS total FROM ledger WHERE job_id = ? GROUP BY party').all(id) as any[];
+  return Object.fromEntries(rows.map((r) => [r.party, r.total]));
+}
+
+// ───────────────────────── the clock and the money ─────────────────────────
+const settleCalled = new Set<string>();
+const cancelCalled = new Set<string>();
+
+async function paySlice(job: Job, s: Slice) {
+  if (s.state === 'held') setSlice(job.id, s.n, 'paying');
+  const st = await fiber.invoiceStatus(s.hash);
+  if (st === 'Paid') {
+    tx(() => {
+      const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(job.id, s.n) as any;
+      if (cur.state === 'paid') return;
+      setSlice(job.id, s.n, 'paid');
+      ledger(job.id, 'customer', 1, `slice ${s.n} paid`);
+    });
+  } else if (st === 'Received' && !settleCalled.has(s.hash)) {
+    settleCalled.add(s.hash);
+    try {
+      await fiber.settle(s.hash, s.preimage);
+    } catch (e) {
+      settleCalled.delete(s.hash);
+      console.error(`job ${job.id} slice ${s.n}: settle failed: ${(e as Error).message}`);
+    }
+  }
+}
+
+async function returnSlice(job: Job, s: Slice) {
+  if (s.state === 'held' || s.state === 'locking') setSlice(job.id, s.n, 'returning');
+  const inv = await fiber.invoiceStatus(s.hash);
+  const pay = await fiber.paymentStatus(s.hash);
+  if (pay === 'Failed' || inv === 'Unknown') {
+    tx(() => {
+      const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(job.id, s.n) as any;
+      if (cur.state === 'returned') return;
+      setSlice(job.id, s.n, 'returned');
+      ledger(job.id, 'tech', 1, `slice ${s.n} returned`);
+    });
+  } else if ((inv === 'Received' || inv === 'Open') && !cancelCalled.has(s.hash)) {
+    cancelCalled.add(s.hash);
+    try {
+      await fiber.cancel(s.hash);
+    } catch (e) {
+      cancelCalled.delete(s.hash);
+      console.error(`job ${job.id} slice ${s.n}: cancel failed: ${(e as Error).message}`);
+    }
+  }
+}
+
+async function processJob(job: Job) {
+  const t = now();
+  const every = INTERVAL_MS[job.pay_every];
+  if (job.state === 'accepted' || job.state === 'late') {
+    const due = slicesDue(t - job.closes_at!, every);
+    if (job.state === 'accepted' && t > job.closes_at!) db.prepare("UPDATE jobs SET state = 'late' WHERE id = ? AND state = 'accepted'").run(job.id);
+    if (due >= SLICES) {
+      finalize(job.id, 'no_show', SLICES);
+      job = q.job(job.id)!;
+    } else {
+      for (const s of q.slices(job.id)) if (s.n <= due && (s.state === 'held' || s.state === 'paying')) await paySlice(job, s);
+      return;
+    }
+  }
+  if (job.state === 'returning') {
+    for (const s of q.slices(job.id)) {
+      if (s.state === 'paid' || s.state === 'returned') continue;
+      if (s.n <= job.pay_count!) await paySlice(job, s);
+      else await returnSlice(job, s);
+    }
+    const left = q.slices(job.id).filter((s) => s.state !== 'paid' && s.state !== 'returned');
+    if (!left.length) {
+      db.prepare("UPDATE jobs SET state = 'done' WHERE id = ? AND state = 'returning'").run(job.id);
+      console.log(`job ${job.id}: done (${job.result}), ${job.pay_count} paid, ${SLICES - job.pay_count!} returned`);
+      settleCalled.clear(); cancelCalled.clear();
+    }
+  }
+}
+
+let ticking = false;
+export async function tick() {
+  if (ticking) return;
+  ticking = true;
+  try {
+    const jobs = db.prepare("SELECT * FROM jobs WHERE state IN ('accepted','late','returning')").all() as Job[];
+    for (const job of jobs) {
+      try {
+        await processJob(job);
+      } catch (e) {
+        console.error(`job ${job.id}: tick error: ${(e as Error).message}`);
+      }
+    }
+  } finally {
+    ticking = false;
+  }
+}
+
+/** On start-up, anything still `locking` never finished locking: send it all back. */
+export function recoverOnStart() {
+  const stuck = db.prepare("SELECT id FROM jobs WHERE state = 'locking'").all() as { id: string }[];
+  for (const j of stuck) {
+    tx(() => {
+      db.prepare("UPDATE jobs SET state = 'returning', result = 'expired', pay_count = 0, ended_at = ? WHERE id = ?").run(now(), j.id);
+      db.prepare("UPDATE slices SET state = 'returning', updated_at = ? WHERE job_id = ?").run(now(), j.id);
+    });
+    console.log(`job ${j.id}: was still locking at start-up, returning it`);
+  }
+}

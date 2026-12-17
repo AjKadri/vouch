@@ -45,21 +45,32 @@ export function gate() {
   };
 }
 
-/** A fresh database file and a fresh copy of the app's modules, so no test sees another's state. */
-export async function fresh() {
-  const { vi } = await import('vitest');
-  vi.resetModules();
-  process.env.DB_PATH = join(mkdtempSync(join(tmpdir(), 'vouch-test-')), 'test.db');
-  const node = new FakeNode();
-  (globalThis as any).__fakeNode = node;
+async function bind() {
   const jobs = await import('../src/server/jobs.js');
   const { db } = await import('../src/server/db.js');
   const settings = await import('../src/server/settings.js');
+  const node = (globalThis as any).__fakeNode as FakeNode;
   const hashOf = (jobId: string, n: number) => (db.prepare('SELECT hash FROM slices WHERE job_id = ? AND n = ?').get(jobId, n) as { hash: string }).hash;
   const job = (id: string) => db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as any;
   const slices = (id: string) => db.prepare('SELECT n, state FROM slices WHERE job_id = ? ORDER BY n').all(id) as { n: number; state: string }[];
   const ledger = (id: string, party: string) => (db.prepare('SELECT COALESCE(SUM(delta),0) t FROM ledger WHERE job_id = ? AND party = ?').get(id, party) as { t: number }).t;
   return { jobs, db, settings, node, hashOf, job, slices, ledger };
+}
+
+/** A fresh database file and a fresh copy of the app's modules, so no test sees another's state. */
+export async function fresh() {
+  const { vi } = await import('vitest');
+  vi.resetModules();
+  process.env.DB_PATH = join(mkdtempSync(join(tmpdir(), 'vouch-test-')), 'test.db');
+  (globalThis as any).__fakeNode = new FakeNode();
+  return bind();
+}
+
+/** The app restarted: new copies of its modules on the same database file and the same two nodes. In-memory state is gone. */
+export async function reopen() {
+  const { vi } = await import('vitest');
+  vi.resetModules();
+  return bind();
 }
 
 /** Create a job and have a customer accept it. Returns what a test needs to act as both people. */

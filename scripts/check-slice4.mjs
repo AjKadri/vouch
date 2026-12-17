@@ -308,7 +308,7 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
     expect('no alert, old or new, contains a link, a job id, a token, a secret, a hash or a 6-digit code', allAlerts.every((m) => !/https?:|\/[tc]\/|\b\d{6}\b/.test(m) && !secrets.some((s) => s && m.includes(s))), `${allAlerts.length} alerts read`);
     if (alertConfigured) {
       const del = await waitFor(async () => db('SELECT delivered FROM alerts WHERE id = ?', [al[0].id])[0].delivered === 1, 'alert delivered', 30_000).catch(() => false);
-      expect('the alert reached the phone service (delivered)', del === true);
+      expect('the alert service accepted the alert (this does not prove a phone showed it: check the phone)', del === true);
     } else log('no alert address is configured, so the alert was recorded but not delivered');
   }
 
@@ -327,7 +327,7 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
     const third = await newJob(V);
     expect('a third job in a day (limit lowered to 2 for this test): 429 with a clear message', third.status === 429 && /limit of 2 jobs/.test(third.json.error), third.json.error);
     restoreSettings();
-    expect('the real limits are what ships: 1 active, 5 a day per visitor; 3 active, 20 a day per address', db("SELECT COUNT(*) AS c FROM settings WHERE key IN ('visitor_active_max','visitor_daily_max','ip_active_max','ip_daily_max')")[0].c === 0);
+    expect('the real limits are what ships: 1 active, 5 a day per visitor; 8 active, 20 a day per address', db("SELECT COUNT(*) AS c FROM settings WHERE key IN ('visitor_active_max','visitor_daily_max','ip_active_max','ip_daily_max')")[0].c === 0);
   }
 
   // ═════════ 10. Fill the channels ═════════

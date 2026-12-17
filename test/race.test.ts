@@ -89,3 +89,30 @@ describe('a tick that began before an arrival', () => {
     expect([f.ledger(B.id, 'customer'), f.ledger(B.id, 'tech')]).toEqual([2, 8]);
   });
 });
+
+describe('Slice 5: arrival, "not here" and a due slice at once', () => {
+  it('a paused job: the tick is held on a slice while "not here" and then the arrival code land. One final result, nothing paid twice', async () => {
+    const f = await fresh();
+    const A = await acceptedJob(f, { payEvery: 'minute', window: { kind: 'relative', minutes: 1 } });
+    vi.setSystemTime(A.closes + 150_000);
+    f.jobs.here(A.techToken); // 2 slices due at the tap
+    const g = gate();
+    f.node.hooks.invoiceStatus = async (hash) => {
+      if (hash === f.hashOf(A.id, 2)) { f.node.hooks.invoiceStatus = undefined; g.reach(); await g.wait; }
+    };
+    const ticking = f.jobs.tick(); // stuck checking slice 2 of the paused job
+    await g.arrived;
+    vi.setSystemTime(A.closes + 250_000);
+    f.jobs.answerHere(A.id, A.secret, 'not_here'); // the clock runs again: 4 due
+    const code = A.code();
+    expect(f.jobs.arrive(A.techToken, code)).toEqual({ result: 'late' }); // arrival at the same moment: 4 due, one result
+    expect(() => f.jobs.answerHere(A.id, A.secret, 'yes')).toThrow(/finished|nothing to answer/);
+    g.release();
+    await ticking;
+    await finishWithTicks(f, A.id);
+    const paid = f.slices(A.id).filter((s) => s.state === 'paid').length, returned = f.slices(A.id).filter((s) => s.state === 'returned').length;
+    expect([paid, returned, paid + returned]).toEqual([4, 6, 10]);
+    expect([f.ledger(A.id, 'customer'), f.ledger(A.id, 'tech')]).toEqual([4, 6]);
+    for (let n = 1; n <= 4; n++) expect(f.node.settleCalls.filter((h) => h === f.hashOf(A.id, n))).toHaveLength(1);
+  });
+});

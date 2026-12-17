@@ -25,8 +25,11 @@ export async function deliverAlerts() {
     try {
       const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain', Title: 'Vouch alert', Priority: 'high' }, body: a.message, signal: AbortSignal.timeout(10_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      db.prepare('UPDATE alerts SET delivered = 1 WHERE id = ?').run(a.id);
-      console.log(`alert ${a.id}: delivered`);
+      // `delivered` means the alert service accepted it and stored it under its own message id. It cannot say whether a phone
+      // showed it: that last step is the phone app's. The id lets anyone check the service really holds this message.
+      const remote = ((await res.json().catch(() => null)) as { id?: unknown } | null)?.id;
+      db.prepare('UPDATE alerts SET delivered = 1, remote_id = ? WHERE id = ?').run(typeof remote === 'string' ? remote.slice(0, 40) : null, a.id);
+      console.log(`alert ${a.id}: accepted by the alert service${typeof remote === 'string' ? ` (message id ${remote.slice(0, 40)})` : ''}`);
     } catch (e) {
       // The address is a secret, so never log the error text of the request itself, only a short reason.
       console.error(`alert ${a.id}: delivery failed (${(e as Error).name === 'TimeoutError' ? 'timed out' : (e as Error).message.replace(/https?:\/\/\S+/g, '[address]')})`);

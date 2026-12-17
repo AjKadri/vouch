@@ -161,6 +161,16 @@ describe('alerts', () => {
     expect(out).not.toMatch(/https?:|123456|0xab|ZZZZ|\/c\//);
     expect(scrub('Vouch: tech node spendable funds are 150 CKB, below 200 CKB.')).toBe('Vouch: tech node spendable funds are 150 CKB, below 200 CKB.');
   });
+  it("keeps the alert service's own message id, so a record shows the service really holds the alert", async () => {
+    const f = await fresh();
+    const { raiseAlert, deliverAlerts } = await import('../src/server/alerts');
+    f.db.prepare("INSERT INTO settings (key, value) VALUES ('alert_url', 'https://ntfy.example/topic-abc')").run();
+    raiseAlert('Vouch test alert.');
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((async () => new Response(JSON.stringify({ id: 'AbC123xyz', event: 'message' }))) as never);
+    await deliverAlerts();
+    spy.mockRestore();
+    expect(f.db.prepare('SELECT delivered d, remote_id r FROM alerts').get()).toMatchObject({ d: 1, r: 'AbC123xyz' });
+  });
   it('is delivered to the configured address once, and a failure never logs the address', async () => {
     const f = await fresh();
     const { raiseAlert, deliverAlerts } = await import('../src/server/alerts');
@@ -211,13 +221,16 @@ describe('guest limits', () => {
     vi.setSystemTime(Date.now() + 25 * 3600_000);
     expect((await f.jobs.createJob({ ...input }, o('v2', 'ip-9'))).id).toBeTruthy();
   });
-  it('three active bonds per network address, however many visitor ids; another address is unaffected', async () => {
+  it('eight active bonds per network address (mobile networks share one), however many visitor ids; another address is unaffected', async () => {
     const f = await fresh();
-    for (let i = 0; i < 3; i++) await f.jobs.createJob({ ...input }, o(`vv${i}`, 'office'));
+    for (let i = 0; i < 8; i++) await f.jobs.createJob({ ...input }, o(`vv${i}`, 'office'));
     const e = await f.jobs.createJob({ ...input }, o('vv-new', 'office')).catch((x) => x);
     expect(e.status).toBe(429);
     expect(e.message).toMatch(/your network/);
-    expect((await f.jobs.createJob({ ...input }, o('vv-new', 'elsewhere'))).id).toBeTruthy();
+    // Another address is not held back by the limit. (The stand-in has one channel, and eight bonds fill it, so it is "full", not 429.)
+    const other = await f.jobs.createJob({ ...input }, o('vv-new', 'elsewhere')).catch((x) => x);
+    expect(other.status).toBe(503);
+    expect(other.message).toMatch(/full right now/);
   });
   it('twenty jobs a day per network address', async () => {
     const f = await fresh();
@@ -407,5 +420,32 @@ describe('link previews and the WhatsApp message', () => {
     expect(url.startsWith('https://wa.me/?text=')).toBe(true);
     expect(decodeURIComponent(url.slice('https://wa.me/?text='.length))).toBe(text);
     expect(url).not.toMatch(/wa\.me\/\d/);
+  });
+});
+
+describe('Slice 4 fix: sharing on WhatsApp', () => {
+  const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17 Safari/605.1.15';
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17 Mobile/15E148 Safari/604.1';
+  const ANDROID = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36';
+  const WIN = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36';
+  it('a phone uses its own share menu if it has one, else the WhatsApp link; a computer opens WhatsApp Web', async () => {
+    const { shareMode, isPhone } = await import('../src/web/share');
+    const share = () => {};
+    expect(shareMode({ userAgent: IPHONE, maxTouchPoints: 5, share })).toBe('phone-menu');
+    expect(shareMode({ userAgent: ANDROID, maxTouchPoints: 5, share })).toBe('phone-menu');
+    expect(shareMode({ userAgent: ANDROID, maxTouchPoints: 5 })).toBe('phone-link');
+    expect(shareMode({ userAgent: MAC, maxTouchPoints: 0, share })).toBe('web'); // Safari on a Mac has share(), but this is a computer
+    expect(shareMode({ userAgent: WIN, maxTouchPoints: 0, share })).toBe('web');
+    expect(shareMode({ userAgent: WIN, maxTouchPoints: 10, share })).toBe('web'); // a touch laptop is still a computer
+    expect(isPhone({ userAgent: MAC, maxTouchPoints: 5 })).toBe(true); // an iPad that asks for the desktop site
+  });
+  it('the web link goes straight to WhatsApp Web with the whole message encoded, and holds only the customer link', async () => {
+    const { whatsappWebUrl, whatsappUrl, shareMessage } = await import('../src/web/share');
+    const msg = shareMessage({ customerName: 'Mrs Okoye', techName: "Chidi O'Neil", windowKind: 'relative', windowMinutes: 1, closesAt: null, payEveryLabel: 'every 10 seconds' }, 'https://vouch.example/c/AbC');
+    const u = new URL(whatsappWebUrl(msg));
+    expect([u.origin, u.pathname]).toEqual(['https://web.whatsapp.com', '/send/']);
+    expect(u.searchParams.get('text')).toBe(msg);
+    expect(new URL(whatsappUrl(msg)).searchParams.get('text')).toBe(msg);
+    expect(msg).toContain('https://vouch.example/c/AbC');
   });
 });

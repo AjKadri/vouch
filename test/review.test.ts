@@ -24,7 +24,7 @@ describe('finding 1: nobody but the customer\'s own browser can touch an accepte
     expect(f.slices(A.id).every((s) => s.state === 'held')).toBe(true);
     expect(f.ledger(A.id, 'tech')).toBe(0); // nothing came back
   });
-  it('the accepting browser is refused too until Slice 5 builds cancelling', async () => {
+  it('the accepting browser is sent to cancel(), and decline() changes nothing', async () => {
     const f = await fresh();
     const A = await acceptedJob(f, { ...input });
     expect(await status(() => f.jobs.decline(A.id, A.secret))).toBe(409);
@@ -135,7 +135,7 @@ describe('finding 8: a failing pass never stops the app', () => {
     process.on('unhandledRejection', onRejection);
     const real = f.db.prepare.bind(f.db);
     vi.spyOn(f.db, 'prepare').mockImplementation(((sql: string) => {
-      if (sql.includes("state IN ('accepted','late','returning')")) throw new Error('database is locked');
+      if (sql.includes("state IN ('accepted','late','paused','returning')")) throw new Error('database is locked');
       return real(sql);
     }) as never);
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});

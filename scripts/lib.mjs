@@ -66,7 +66,7 @@ export function limitsBack(run = db) {
  */
 export function cleanupStuck(tag, run = db) {
   if (!tag) return;
-  run("UPDATE jobs SET created_at = created_at - 46800000 WHERE tech_name = ? AND state IN ('accepted','late')", [tag]);
+  run("UPDATE jobs SET created_at = created_at - 46800000 WHERE tech_name = ? AND state IN ('accepted','late','paused')", [tag]);
   run("UPDATE jobs SET offered_at = offered_at - 86400000 WHERE tech_name = ? AND state = 'offered'", [tag]);
 }
 

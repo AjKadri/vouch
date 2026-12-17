@@ -1,6 +1,6 @@
 {
   "name": "vouch",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "check:slice3": "node scripts/check-slice3.mjs",
     "audit:locks": "node scripts/audit-locks.mjs",
     "check:slice4": "node scripts/check-slice4.mjs",
+    "check:slice5": "node scripts/check-slice5.mjs",
     "alert:set": "node scripts/set-alert.mjs",
     "alert:test": "node scripts/test-alert.mjs"
   },

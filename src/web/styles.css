@@ -37,3 +37,12 @@ details summary { cursor: pointer; }
 
 .link input { min-width: 0; }
 @media (max-width: 420px) { .big { font-size: 34px; } .code { font-size: 38px; letter-spacing: 4px; } .row { gap: 6px 12px; } }
+
+fieldset.choices { border: 0; padding: 0; margin: 14px 0 0; min-width: 0; }
+fieldset.choices legend { font-weight: 600; padding: 0; margin-bottom: 4px; }
+label.choice { display: flex; gap: 10px; align-items: center; font-weight: 400; margin: 6px 0; padding: 10px 12px; min-height: 48px; border: 1px solid #ccc; border-radius: 8px; background: #fff; cursor: pointer; }
+label.choice:has(input:checked) { border-color: #222; box-shadow: 0 0 0 1px #222; }
+label.choice input[type=radio] { width: 20px; height: 20px; margin: 0; flex: none; }
+label.choice small { display: block; color: #666; font-weight: 400; font-size: 13px; }
+textarea.msg { width: 100%; font: inherit; font-size: 15px; padding: 10px; border: 1px solid #bbb; border-radius: 6px; background: #fafaf8; resize: vertical; }
+.link select { width: auto; flex: 1; min-width: 0; }

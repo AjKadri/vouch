@@ -8,6 +8,9 @@ type CustJob = {
   payEvery?: string; payEveryLabel?: string; windowKind?: string; windowMinutes?: number; closesAt?: number | null; arrivedAt?: number | null;
   serverNow: number; paid?: number; returned?: number; lost?: number; due?: number; slices?: SliceV[]; code?: { value: string; expiresAt: number } | null;
   privatePath?: string;
+  pausedAt?: number | null; answerBy?: number | null; notHereAt?: number | null;
+  cancelNow?: { stayPaid: number; returned: number } | null;
+  lateRequest?: { status: string; moveMs: number; originalClosesAt: number; newClosesAt: number | null } | null;
 };
 
 // No amounts here: what you received is shown below, from the ledger.
@@ -17,6 +20,8 @@ const RESULT: Record<string, string> = {
   no_show: 'The technician did not arrive in time and every slice fell due.',
   declined: 'This job was cancelled before it started. Nothing was paid.',
   expired: 'This job ended before the technician arrived. What was paid and what came back is shown below.',
+  unconfirmed: 'The technician said they had arrived and you did not answer in time. What had fallen due when they said it was paid to you; the rest went back to them.',
+  cancelled: 'You cancelled this job. What had fallen due by then was paid to you; the rest went back to the technician.',
 };
 
 const store = {
@@ -31,6 +36,7 @@ export function Customer({ id }: { id: string }) {
   const [err, setErr] = useState('');
   const [copied, setCopied] = useState(false);
   const [claimMsg, setClaimMsg] = useState('');
+  const [asking, setAsking] = useState(false); // the cancel screen is open
 
   // Coming back as the customer: from the private link (its secret is after the # and never sent anywhere until now), or from
   // the copy this browser saved. Either hands the secret to the server, which sets the cookie if it is the right one.
@@ -53,11 +59,11 @@ export function Customer({ id }: { id: string }) {
   if (error && !j) return <main><div className="error">{error}</div></main>;
   if (!j) return <main>Loading…</main>;
 
-  async function act(path: string) {
+  async function act(path: string, body: unknown = {}) {
     setBusy(true); setErr('');
-    try { await api(`/api/c/${id}/${path}`, {}); setTick((x) => x + 1); reload(); }
-    catch (e) { setErr((e as Error).message); }
-    setBusy(false);
+    try { await api(`/api/c/${id}/${path}`, body); setTick((x) => x + 1); reload(); return true; }
+    catch (e) { setErr((e as Error).message); return false; }
+    finally { setBusy(false); }
   }
 
   if (j.viewer === 'other') {
@@ -78,7 +84,8 @@ export function Customer({ id }: { id: string }) {
 
   const t = now();
   const lateMs = j.closesAt ? t - j.closesAt : 0;
-  const live = j.state === 'accepted' || j.state === 'late';
+  const live = j.state === 'accepted' || j.state === 'late' || j.state === 'paused';
+  const lr = j.lateRequest;
   const when = j.windowKind === 'fixed' && j.closesAt ? `by ${fmtClock(j.closesAt)} today` : `within ${j.windowMinutes} minute${j.windowMinutes! > 1 ? 's' : ''} of you accepting`;
   const privateLink = j.privatePath ? `${location.origin}${j.privatePath}` : '';
 
@@ -91,7 +98,7 @@ export function Customer({ id }: { id: string }) {
         <div className="card">
           <p><b>{j.techName}</b> promises to arrive <b>{when}</b>.</p>
           <p>They have locked <b>10 test CKB</b> behind that promise. If they're late, you're paid <b>1 CKB {j.payEveryLabel}</b> you wait, up to 10 CKB. If they're on time, you get nothing and they keep it all.</p>
-          <p className="muted"><b>Pays {j.payEveryLabel}.</b> The clock starts when the window closes.</p>
+          <p className="muted"><b>Pays {j.payEveryLabel}.</b> The window starts the moment you tap Accept, and the clock starts when it closes.</p>
           <p>Locked now: <b>{j.slices!.length} of 10</b> slices.</p>
           <Slices slices={j.slices!} />
           <details><summary className="muted">Lock hashes, for checking</summary>{j.slices!.map((s) => <div key={s.n} className="mono">{s.n}. {s.hash}</div>)}</details>
@@ -106,7 +113,18 @@ export function Customer({ id }: { id: string }) {
 
       {live && (
         <div className="card">
-          {j.state === 'accepted' && j.closesAt && t <= j.closesAt ? (
+          {j.state === 'paused' ? (
+            <>
+              <span className="badge">Paused</span>
+              <p style={{ margin: '8px 0' }}><b>{j.techName} says they're at your door.</b> Are they?</p>
+              <div className="actions">
+                <button type="button" disabled={busy} onClick={() => void act('confirm', { answer: 'yes' })}>Yes, they're here</button>
+                <button type="button" className="secondary" disabled={busy} onClick={() => void act('confirm', { answer: 'not_here' })}>No, they're not here</button>
+              </div>
+              <p className="muted">Nothing more is paid while you decide. You have {j.answerBy ? fmtDur(j.answerBy - t) : '…'} to answer. "Yes" counts their arrival from when they tapped. "Not here" starts the clock again and pays the time you waited. If you don't answer, the rest of the bond goes back to them. Please answer honestly: saying "not here" while they are at your door is unfair to them.</p>
+              {err && <div className="error" role="alert">{err}</div>}
+            </>
+          ) : j.state === 'accepted' && j.closesAt && t <= j.closesAt ? (
             <>Arrival promised by <b>{fmtClock(j.closesAt)}</b><div className="big">{fmtDur(j.closesAt - t)}</div></>
           ) : (
             <>Late by<div className="big">{fmtDur(lateMs)}</div>You've been paid <b>{j.paid} CKB</b>.</>
@@ -121,6 +139,19 @@ export function Customer({ id }: { id: string }) {
           )}
         </div>
       )}
+
+      {live && lr?.status === 'pending' && j.state === 'accepted' && (
+        <div className="card">
+          <b>{j.techName} is running late and asks for {Math.round(lr.moveMs / 60_000)} more minutes.</b>
+          <p style={{ margin: '6px 0' }}>Arrive by <b>{fmtClock(lr.newClosesAt!)}</b> instead of <b>{fmtClock(lr.originalClosesAt)}</b>. Only the time moves: the bond, the 10 slices and the pay setting stay the same. Answer before {fmtClock(lr.originalClosesAt)}, or the original time stands.</p>
+          <div className="actions">
+            <button type="button" disabled={busy} onClick={() => void act('late', { accept: true })}>Accept the new time</button>
+            <button type="button" className="secondary" disabled={busy} onClick={() => void act('late', { accept: false })}>Keep the original time</button>
+          </div>
+          {err && <div className="error" role="alert">{err}</div>}
+        </div>
+      )}
+      {live && lr?.status === 'accepted' && <div className="notice">New arrival time: <b>{fmtClock(lr.newClosesAt!)}</b> (it was {fmtClock(lr.originalClosesAt)}).</div>}
 
       {(j.state === 'returning' || j.state === 'done') && (
         <div className="card">
@@ -137,6 +168,31 @@ export function Customer({ id }: { id: string }) {
       )}
 
       {j.state !== 'offered' && <Slices slices={j.slices!} />}
+
+      {live && j.cancelNow && (
+        <div className="card">
+          {!asking ? (
+            <>
+              <b>Changed your mind?</b>
+              <p className="muted" style={{ margin: '2px 0 8px' }}>You can cancel until the technician's arrival is confirmed.</p>
+              <button type="button" className="secondary" onClick={() => { setAsking(true); setErr(''); }}>Cancel this job</button>
+            </>
+          ) : (
+            <>
+              <b>Cancel this job?</b>
+              <p style={{ margin: '6px 0' }}>If you cancel now, <b>{j.cancelNow.stayPaid} CKB stay paid to you</b> and <b>{j.cancelNow.returned} CKB return to {j.techName}</b>.{j.state === 'paused' ? ' The time since they tapped "I\'m here" is not charged.' : ''}</p>
+              <p className="muted">This is counted when you confirm, so a payment that falls due before then stays paid too. You can only do this once.</p>
+              <div className="actions">
+                <button type="button" disabled={busy} onClick={() => void act('cancel').then((ok) => ok && setAsking(false))}>Yes, cancel the job</button>
+                <button type="button" className="secondary" disabled={busy} onClick={() => setAsking(false)}>Keep the job</button>
+              </div>
+              {err && <div className="error" role="alert">{err}</div>}
+            </>
+          )}
+        </div>
+      )}
+
+      {live && <p className="muted"><b>Known limitation:</b> if you say "not here" while the technician is really at your door, the clock starts again and they can lose up to the whole 10 CKB bond. Please answer honestly.</p>}
 
       {privateLink && (
         <div className="card">

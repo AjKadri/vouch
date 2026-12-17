@@ -13,8 +13,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   tech_token TEXT NOT NULL UNIQUE,
   tech_name TEXT NOT NULL,
   customer_name TEXT NOT NULL,
-  state TEXT NOT NULL,            -- locking, offered, accepted, late, returning, done (paused arrives in Slice 5)
-  result TEXT,                    -- on_time, late, no_show, unconfirmed, declined, expired
+  state TEXT NOT NULL,            -- locking, offered, accepted, late, paused, returning, done
+  result TEXT,                    -- on_time, late, no_show, unconfirmed, declined, expired, cancelled
   pay_every TEXT NOT NULL,        -- minute | 10s
   window_kind TEXT NOT NULL,      -- relative | fixed
   window_minutes INTEGER,
@@ -100,3 +100,19 @@ db.exec('CREATE INDEX IF NOT EXISTS jobs_ip ON jobs (ip_hash, created_at)');
 // A slice that was owed to the customer but whose lock was gone: recorded as returned, never as paid.
 const sliceColumns = (db.prepare('PRAGMA table_info(slices)').all() as { name: string }[]).map((c) => c.name);
 if (!sliceColumns.includes('lost')) db.exec('ALTER TABLE slices ADD COLUMN lost INTEGER NOT NULL DEFAULT 0');
+
+// Slice 5. "I'm here": the tap's time, the slices due at that moment (nothing after it is charged while paused), the time the
+// customer has to answer, and whether the one tap has been used. `not_here_at` is when the customer said "not here".
+const more: [string, string][] = [
+  ['paused_at', 'INTEGER'], ['paused_due', 'INTEGER'], ['answer_by', 'INTEGER'],
+  ['paused_late_ms', 'INTEGER'], ['pause_used', 'INTEGER NOT NULL DEFAULT 0'], ['not_here_at', 'INTEGER'],
+  // Running late: one request per job. late_status is NULL (never asked), pending, accepted, refused, lapsed or void (the job ended first).
+  // The move is stored as a length of time, so a restart that shifts the clock moves the request with it.
+  ['late_status', 'TEXT'], ['late_delta_ms', 'INTEGER'], ['late_asked_at', 'INTEGER'], ['orig_closes_at', 'INTEGER'],
+  // Wrong arrival codes on this job, ever, and when the last attempt was made once guessing was slowed. Kept here so a restart doesn't reset them.
+  ['code_fails', 'INTEGER NOT NULL DEFAULT 0'], ['code_slow_at', 'INTEGER'],
+];
+for (const [name, type] of more) if (!jobColumns.includes(name)) db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${type}`);
+// The alert service's own id for a message it accepted: proof it holds it. Whether a phone showed it is not something Vouch can know.
+const alertColumns = (db.prepare('PRAGMA table_info(alerts)').all() as { name: string }[]).map((c) => c.name);
+if (!alertColumns.includes('remote_id')) db.exec('ALTER TABLE alerts ADD COLUMN remote_id TEXT');

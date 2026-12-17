@@ -46,6 +46,20 @@ export function restoreSettings(run = db) {
   touched.clear();
 }
 
+// The per-visitor limits would stop an operator's check, which makes many jobs from one address. A check that drives the
+// app over the SSH tunnel turns them off for its run and puts back what it found. Slice 4's check leaves them ON.
+let limitsWas;
+export function limitsOff(run = db) {
+  if (limitsWas === undefined) limitsWas = run('SELECT value FROM settings WHERE key = ?', ['guest_limits'])[0]?.value ?? null;
+  run("INSERT INTO settings (key, value) VALUES ('guest_limits', '0') ON CONFLICT(key) DO UPDATE SET value = '0'");
+}
+export function limitsBack(run = db) {
+  if (limitsWas === undefined) return;
+  if (limitsWas === null) run("DELETE FROM settings WHERE key = 'guest_limits'");
+  else run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', ['guest_limits', limitsWas]);
+  limitsWas = undefined;
+}
+
 /**
  * After an aborted run: end the unfinished jobs THIS run created, and only those. Every job a check creates carries the
  * run's own name tag, so nobody else's job can match. Nothing is paid that wasn't due: the job is moved past its limit.

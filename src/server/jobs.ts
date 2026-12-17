@@ -5,6 +5,8 @@ import { db, tx } from './db.js';
 import * as fiber from './fiber.js';
 import { fundsLow, maintain } from './funds.js';
 import * as settings from './settings.js';
+import { raiseAlert } from './alerts.js';
+import { checkGuestLimits } from './limits.js';
 
 export class UserError extends Error {
   constructor(public status: number, message: string) {
@@ -21,7 +23,7 @@ type Job = {
   created_at: number; offered_at: number | null; accepted_at: number | null;
   arrived_at: number | null; ended_at: number | null; downtime_ms: number; offer_ttl_ms: number | null;
 };
-type Slice = { job_id: string; n: number; hash: string; preimage: string; channel: string; state: string };
+type Slice = { job_id: string; n: number; hash: string; preimage: string; channel: string; state: string; lost: number };
 
 const q = {
   job: (id: string) => db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as Job | undefined,
@@ -66,7 +68,10 @@ export type CreateInput = {
   window?: { kind?: string; minutes?: number; at?: number };
 };
 
-export async function createJob(input: CreateInput): Promise<{ id: string; techToken: string }> {
+/** Who is creating the job, as the server saw it: an anonymous visitor id and a keyed hash of the network address. Absent in tests. */
+export type Origin = { visitor: string; ipHash: string };
+
+export async function createJob(input: CreateInput, origin?: Origin): Promise<{ id: string; techToken: string }> {
   const payEvery = input.payEvery as PayEvery;
   if (payEvery !== 'minute' && payEvery !== '10s') throw new UserError(400, 'Choose whether it pays every minute or every 10 seconds.');
   const customerName = clean(input.customerName, 60);
@@ -101,6 +106,7 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
   const slices: { n: number; hash: string; preimage: string }[] = [];
   for (let n = 1; n <= SLICES; n++) slices.push({ n, ...fiber.makeSecret() });
   const channel = tx(() => {
+    if (origin) checkGuestLimits(origin.visitor, origin.ipHash, t0, (status, msg) => { throw new UserError(status, msg); });
     const used = new Map<string, number>();
     for (const r of db.prepare("SELECT channel, COUNT(*) c FROM slices WHERE state IN ('locking','held','paying','returning') GROUP BY channel").all() as any[])
       used.set(r.channel, r.c);
@@ -109,8 +115,8 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
       .sort((a, b) => (used.get(a.outpoint) ?? 0) - (used.get(b.outpoint) ?? 0));
     if (!ok.length) return null;
     const ch = ok[0].outpoint;
-    db.prepare(`INSERT INTO jobs (id, tech_token, tech_name, customer_name, state, pay_every, window_kind, window_minutes, closes_at, channel, code_secret, created_at)
-                VALUES (?,?,?,?, 'locking', ?,?,?,?,?,?,?)`).run(id, techToken, techName, customerName, payEvery, w.kind!, windowMinutes, closesAt, ch, codeSecret, t0);
+    db.prepare(`INSERT INTO jobs (id, tech_token, tech_name, customer_name, state, pay_every, window_kind, window_minutes, closes_at, channel, code_secret, created_at, visitor, ip_hash)
+                VALUES (?,?,?,?, 'locking', ?,?,?,?,?,?,?,?,?)`).run(id, techToken, techName, customerName, payEvery, w.kind!, windowMinutes, closesAt, ch, codeSecret, t0, origin?.visitor ?? null, origin?.ipHash ?? null);
     const ins = db.prepare("INSERT INTO slices (job_id, n, hash, preimage, channel, state, updated_at) VALUES (?,?,?,?,?, 'locking', ?)");
     for (const s of slices) ins.run(id, s.n, s.hash, s.preimage, ch, t0);
     ledger(id, 'tech', BOND_CKB, 'test balance');
@@ -200,6 +206,28 @@ export function decline(id: string, custSecret: string | undefined): void {
   } else throw new UserError(409, 'This job has already finished.');
 }
 
+/**
+ * The technician takes back an offer nobody has accepted: the bond returns, nothing is paid. Once a customer has accepted,
+ * this is refused: an accepted job can only be ended by the customer's own browser (Slice 5) or by arrival.
+ * It shares one transaction rule with accept(), so if both happen at once exactly one of them wins.
+ */
+export function withdraw(techToken: string): void {
+  const job = q.jobByToken(techToken);
+  if (!job) throw new UserError(404, 'No such job.');
+  if (job.state !== 'offered') throw new UserError(409, job.state === 'locking' ? 'The bond is still being locked.' : job.state === 'accepted' || job.state === 'late' ? 'The customer has already accepted this job, so it can no longer be taken back.' : 'This job has already finished.');
+  if (!finalize(job.id, 'declined', 0)) throw new UserError(409, 'The customer accepted at the same moment, so this job can no longer be taken back.');
+}
+
+/**
+ * The customer's private link, or the copy their browser saved, hands the secret back to claim the job on a new phone or
+ * a browser that lost its cookie. Only the real secret works; the server never says what the right one is.
+ */
+export function claim(id: string, secret: string | undefined): string {
+  const job = q.job(id);
+  if (!job || !custMatches(job, secret)) throw new UserError(403, "That private link isn't right for this job. Ask the technician for a new link.");
+  return secret!;
+}
+
 // ───────────────────────── arrival ─────────────────────────
 /** Ends a job. Slices already paid or being paid stay paid: the count never goes below them. One caller wins; the rest get false. */
 function finalize(id: string, result: string, payCount: number, arrivedAt: number | null = null): boolean {
@@ -234,7 +262,7 @@ export function arrive(techToken: string, code: string): { result: string } {
 
 // ───────────────────────── views ─────────────────────────
 function sliceView(id: string) {
-  return q.slices(id).map((s) => ({ n: s.n, state: s.state === 'locking' ? 'held' : s.state, hash: s.hash }));
+  return q.slices(id).map((s) => ({ n: s.n, state: s.state === 'locking' ? 'held' : s.state, hash: s.hash, lost: s.lost === 1 }));
 }
 function summary(job: Job, slices: ReturnType<typeof sliceView>) {
   const t = now();
@@ -249,6 +277,8 @@ function summary(job: Job, slices: ReturnType<typeof sliceView>) {
     offerExpiresAt: job.state === 'offered' ? offerExpiresAt(job) : null,
     paid: slices.filter((s) => s.state === 'paid').length,
     returned: slices.filter((s) => s.state === 'returned').length,
+    // Slices that were owed to the customer but whose lock was gone. Returned to the technician, never shown as paid.
+    lost: slices.filter((s) => s.lost).length,
     slices,
   };
 }
@@ -271,7 +301,8 @@ export function customerView(id: string, custSecret: string | undefined) {
     return { id: job.id, state: active ? 'accepted_elsewhere' : job.state, result: job.result, techName: job.tech_name, viewer: 'other' as const, serverNow: now() };
   }
   const active = job.state === 'accepted' || job.state === 'late';
-  return { ...summary(job, slices), viewer: 'customer' as const, code: active ? currentCode(job.code_secret) : null };
+  // `privatePath` goes only to a browser that proved it is the customer's: never to the technician, never to another browser.
+  return { ...summary(job, slices), viewer: 'customer' as const, code: active ? currentCode(job.code_secret) : null, privatePath: `/c/${job.id}#${custSecret}` };
 }
 
 export function paymentRecord(id: string) {
@@ -328,16 +359,41 @@ async function paySlice(job: Job, s: Slice) {
   const st = await fiber.invoiceStatus(s.hash);
   if (st === 'Paid') return markPaid(job.id, s.n);
   if (!owed(job.id, s.n)) return;
+  if (st !== 'Received') {
+    // Owed, but the lock is gone (cancelled, expired or never there). If tech's payment is also definitely over, nobody can
+    // be paid this slice. It is recorded as returned, flagged lost, and an alert goes out. It is never shown as paid.
+    const pay = await fiber.paymentStatus(s.hash);
+    if (pay === 'Failed' || pay === 'NotFound') return markLost(job.id, s.n);
+    return; // tech's payment still moving: decide on a later tick
+  }
   if (s.state === 'held' || s.state === 'locking') setSlice(job.id, s.n, 'paying');
-  if (st === 'Received' && due('settle', s.hash)) {
+  if (due('settle', s.hash)) {
     try {
       await fiber.settle(s.hash, s.preimage);
     } catch (e) {
       console.error(`job ${job.id} slice ${s.n}: settle failed: ${(e as Error).message}`);
     }
-  } else if (st !== 'Received') {
-    console.error(`job ${job.id} slice ${s.n}: due to pay but invoice is ${st}`);
   }
+}
+
+/**
+ * Slice n was owed to the customer, but its lock no longer exists and the payment behind it is over. The money is back
+ * with tech, so the ledger credits the technician, exactly as for any returned slice. The customer is not paid and is told.
+ */
+function markLost(jobId: string, n: number) {
+  const done = tx(() => {
+    const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(jobId, n) as { state: string };
+    if (cur.state === 'returned' || cur.state === 'paid') return false;
+    // The job may have ended while we asked the nodes (an arrival wins): then the slice is no longer owed, and the
+    // ordinary return path deals with it. Asked again here, in the same step that records it.
+    if (!owed(jobId, n)) return false;
+    db.prepare("UPDATE slices SET state = 'returned', lost = 1, updated_at = ? WHERE job_id = ? AND n = ?").run(now(), jobId, n);
+    ledger(jobId, 'tech', 1, `slice ${n} returned: its lock was gone, so it could not be paid`);
+    // No link, code or secret: only a short reference an operator can look up.
+    raiseAlert(`Vouch: slice ${n} of job ${jobId.slice(0, 4)} was owed to a customer but its lock was gone, so it could not be paid. It was returned to the technician. Check the nodes.`);
+    return true;
+  });
+  if (done) console.error(`job ${jobId} slice ${n}: owed but its lock is gone; recorded as returned, not paid, and alerted`);
 }
 
 async function returnSlice(job: Job, s: Slice) {

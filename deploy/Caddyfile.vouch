@@ -1,7 +1,8 @@
-# NOT APPLIED. Going public is the one shared step in PLAN.md: add this as Vouch's own Caddy file
-# (for example /etc/caddy/vouch.caddy, imported by the main Caddyfile), then reload Caddy.
-# Replace vouch.example.com with the real hostname.
-vouch.example.com {
-	encode gzip
+# Vouch. Installed as /etc/caddy/vouch.caddy and pulled in from /etc/caddy/Caddyfile with one line:
+#   import /etc/caddy/vouch.caddy
+# No trusted_proxies on purpose: Caddy then ignores any X-Forwarded-For a visitor sends and sets its own, so the app
+# (which trusts only loopback) counts each visitor under their real address.
+vouch.ajkadri.dev {
+	encode zstd gzip
 	reverse_proxy 127.0.0.1:18400
 }

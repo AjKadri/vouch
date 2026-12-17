@@ -6,6 +6,12 @@ const DEFAULTS = {
   refill_amount: 100,         // CKB per refill, never more than cust can spare on that channel
   alert_below: 200,           // CKB: alert and stop new jobs when tech's total spendable funds stay below this
   offer_ttl_ms: 15 * 60_000,  // an unaccepted offer returns its bond after this long
+  guest_limits: 1,            // 0 turns the per-visitor and per-address limits off; only the operator's own checks do that
+  visitor_active_max: 1,      // active bonds per visitor
+  visitor_daily_max: 5,       // jobs per visitor in 24 hours
+  ip_active_max: 3,           // active bonds per network address
+  ip_daily_max: 20,           // jobs per network address in 24 hours
+  ip_requests_per_minute: 300,// API requests per network address; one open page uses 60
   lock_delay_ms: 0,           // fault hook for the checks: wait this long after locking each slice
   lock_fail_after: 0,         // fault hook for the checks: if above 0, fail locking after this many slices
 } as const;

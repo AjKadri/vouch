@@ -4,6 +4,7 @@
 import { db, tx } from './db.js';
 import * as fiber from './fiber.js';
 import * as settings from './settings.js';
+import { deliverAlerts, raiseAlert } from './alerts.js';
 
 const now = () => Date.now();
 type Refill = { id: number; channel: string; amount: number; hash: string; preimage: string; state: string; created_at: number };
@@ -75,29 +76,13 @@ async function checkAlert() {
   if (total < below && !active) {
     const message = `Vouch: tech node spendable funds are ${total} CKB, below ${below} CKB, and cust could not refill them. New jobs are paused. Send testnet CKB to the tech node.`;
     tx(() => {
-      db.prepare('INSERT INTO alerts (at, message) VALUES (?, ?)').run(now(), message);
+      raiseAlert(message);
       settings.setMeta('alert_active', '1');
     });
     console.error(`ALERT: ${message}`);
   } else if (total >= below && active) {
     settings.setMeta('alert_active', '0');
     console.log(`alert cleared: tech spendable ${total} CKB`);
-  }
-  await deliverAlerts();
-}
-
-async function deliverAlerts() {
-  const url = settings.str('alert_url') ?? process.env.ALERT_URL;
-  if (!url) return;
-  for (const a of db.prepare('SELECT id, message FROM alerts WHERE delivered = 0 ORDER BY id').all() as { id: number; message: string }[]) {
-    try {
-      const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain', Title: 'Vouch alert', Priority: 'high' }, body: a.message, signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      db.prepare('UPDATE alerts SET delivered = 1 WHERE id = ?').run(a.id);
-      console.log(`alert ${a.id}: delivered`);
-    } catch (e) {
-      console.error(`alert ${a.id}: delivery failed: ${(e as Error).message}`);
-    }
   }
 }
 
@@ -106,10 +91,13 @@ export async function maintain() {
   if (busy) return;
   busy = true;
   try {
-    await topUp();
-    await checkAlert();
-  } catch (e) {
-    console.error(`funds: ${(e as Error).message}`);
+    try {
+      await topUp();
+      await checkAlert();
+    } catch (e) {
+      console.error(`funds: ${(e as Error).message}`);
+    }
+    await deliverAlerts(); // every pass, so an alert raised anywhere (a lost lock, say) reaches the phone even while a refill is running
   } finally {
     busy = false;
   }

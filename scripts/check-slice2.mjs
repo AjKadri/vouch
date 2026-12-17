@@ -1,7 +1,7 @@
 // Slice 2 check. Drives the hosted app and compares what it says with what the two Fiber nodes say.
 // Reaches the server through an SSH tunnel (the app and node RPC ports are localhost-only on the server).
 import { spawn } from 'node:child_process';
-import { db as appDb } from './lib.mjs';
+import { db as appDb, limitsOff, limitsBack } from './lib.mjs';
 
 const HOST = process.env.VOUCH_HOST ?? 'myvps';
 const P = { app: 28400, tech: 28227, cust: 28327 };
@@ -29,7 +29,7 @@ class Browser {
   async call(path, body) {
     const res = await fetch(`http://127.0.0.1:${P.app}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { 'content-type': 'application/json', cookie: Object.entries(this.jar).map(([k, v]) => `${k}=${v}`).join('; ') },
+      headers: { 'content-type': 'application/json', connection: 'close', cookie: Object.entries(this.jar).map(([k, v]) => `${k}=${v}`).join('; ') },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     for (const c of res.headers.getSetCookie()) { const [kv] = c.split(';'); const i = kv.indexOf('='); this.jar[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -94,7 +94,7 @@ async function nodeTruth(job) {
 (async () => {
   await sleep(2500); // tunnel
   console.log(`\nSlice 2 check, ${new Date().toISOString()}\n`);
-  const health = await (await fetch(`http://127.0.0.1:${P.app}/api/health`)).json();
+  const health = await (await fetch(`http://127.0.0.1:${P.app}/api/health`, { headers: { connection: 'close' } })).json();
   log('app health', JSON.stringify(health));
   const before = await nodes();
   log(`nodes before: tech local ${total(before, 'tech', 'local')} CKB, locked out ${total(before, 'tech', 'offered')}, live TLCs ${before.tech.reduce((a, c) => a + c.tlcs, 0)}; cust local ${total(before, 'cust', 'local')} CKB, locked in ${total(before, 'cust', 'received')}, live TLCs ${before.cust.reduce((a, c) => a + c.tlcs, 0)}`);
@@ -105,6 +105,7 @@ async function nodeTruth(job) {
     process.exit(3);
   }
   expect('start: nothing is locked on either node', true);
+  limitsOff(); // this run makes several jobs from one address; put back at the end
 
   // Fixed time that can't finish within 12 hours
   console.log('\n-- Fixed time that cannot finish within 12 hours');
@@ -193,5 +194,6 @@ async function nodeTruth(job) {
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed${failed.length ? `; FAILED: ${failed.map((f) => f.name).join('; ')}` : ''}`);
+  limitsBack();
   process.exit(failed.length ? 1 : 0);
-})().catch((e) => { console.error('CHECK ABORTED:', e); process.exit(2); });
+})().catch((e) => { console.error('CHECK ABORTED:', e); try { limitsBack(); } catch {} process.exit(2); });

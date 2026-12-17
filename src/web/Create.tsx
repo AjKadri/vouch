@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from './api';
 import { TestNotice } from './Slices';
+import { TECH_KEY } from './share';
 
 export function Create() {
   const [techName, setTechName] = useState('');
@@ -11,6 +12,17 @@ export function Create() {
   const [payEvery, setPayEvery] = useState<'minute' | '10s'>('minute');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [open, setOpen] = useState<{ token: string; customerName: string } | null>(null);
+
+  // A job still in progress on this device: lead the technician back to it instead of leaving them to start another.
+  useEffect(() => {
+    let token = '';
+    try { token = JSON.parse(localStorage.getItem(TECH_KEY) ?? '{}').token ?? ''; } catch { /* nothing saved */ }
+    if (!token) return;
+    api<{ state: string; customerName: string }>(`/api/t/${token}`)
+      .then((r) => { if (r.state !== 'done') setOpen({ token, customerName: r.customerName }); })
+      .catch(() => {});
+  }, []);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -27,6 +39,7 @@ export function Create() {
     setBusy(true);
     try {
       const r = await api<{ id: string; techToken: string }>('/api/jobs', { techName, customerName, window, payEvery });
+      try { localStorage.setItem(TECH_KEY, JSON.stringify({ token: r.techToken })); } catch { /* private mode */ }
       location.href = `/t/${r.techToken}`;
     } catch (err) {
       setError((err as Error).message);
@@ -39,6 +52,7 @@ export function Create() {
       <h1>Vouch</h1>
       <p className="sub">Lock money behind your arrival time. If you're late, the customer is paid for every interval they wait.</p>
       <TestNotice />
+      {open && <div className="card"><b>You have a job in progress</b> for {open.customerName}. <a href={`/t/${open.token}`}>Open it</a></div>}
       <form className="card" onSubmit={submit}>
         <label htmlFor="tn">Your name</label>
         <input id="tn" type="text" value={techName} onChange={(e) => setTechName(e.target.value)} placeholder="Chidi" maxLength={60} required />

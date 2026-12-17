@@ -91,3 +91,12 @@ const jobColumns = (db.prepare('PRAGMA table_info(jobs)').all() as { name: strin
 if (!jobColumns.includes('downtime_ms')) db.exec('ALTER TABLE jobs ADD COLUMN downtime_ms INTEGER NOT NULL DEFAULT 0');
 // Per-job offer limit, set only by the checks, so a check never changes how long anyone else's offer lasts.
 if (!jobColumns.includes('offer_ttl_ms')) db.exec('ALTER TABLE jobs ADD COLUMN offer_ttl_ms INTEGER');
+
+// Slice 4: who created a job, for the per-visitor and per-address limits. `ip_hash` is a keyed hash, never the address.
+if (!jobColumns.includes('visitor')) db.exec('ALTER TABLE jobs ADD COLUMN visitor TEXT');
+if (!jobColumns.includes('ip_hash')) db.exec('ALTER TABLE jobs ADD COLUMN ip_hash TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS jobs_visitor ON jobs (visitor, created_at)');
+db.exec('CREATE INDEX IF NOT EXISTS jobs_ip ON jobs (ip_hash, created_at)');
+// A slice that was owed to the customer but whose lock was gone: recorded as returned, never as paid.
+const sliceColumns = (db.prepare('PRAGMA table_info(slices)').all() as { name: string }[]).map((c) => c.name);
+if (!sliceColumns.includes('lost')) db.exec('ALTER TABLE slices ADD COLUMN lost INTEGER NOT NULL DEFAULT 0');

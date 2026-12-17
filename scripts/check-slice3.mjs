@@ -3,7 +3,7 @@
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { startTunnel, sleep, ssh, db, setSetting, restoreSettings, rpcOn, readNode, Browser, cleanupStuck } from './lib.mjs';
+import { startTunnel, sleep, ssh, db, setSetting, restoreSettings, limitsOff, limitsBack, rpcOn, readNode, Browser, cleanupStuck } from './lib.mjs';
 
 const P = { app: 29400, tech: 29227, cust: 29327 };
 const ALERT_SERVER_PORT = 19999, ALERT_SERVER_VIA = 18997;
@@ -22,7 +22,7 @@ const log = (...a) => console.log(`[+${String(Math.round((Date.now() - t0) / 100
 const results = [];
 /** End this run's own unfinished jobs and put back only the settings it changed. Never touches anyone else's. */
 function abort(code) {
-  try { cleanupStuck(TAG); restoreSettings(); console.error('this run\'s unfinished jobs were ended and its settings restored'); } catch (e) { console.error('cleanup failed:', e.message); }
+  try { cleanupStuck(TAG); restoreSettings(); limitsBack(); console.error('this run\'s unfinished jobs were ended and its settings restored'); } catch (e) { console.error('cleanup failed:', e.message); }
   process.exit(code);
 }
 process.on('SIGINT', () => abort(130));
@@ -114,6 +114,7 @@ void crashTour;
     process.exit(3);
   }
   expect('start: nothing is locked on either node, and the app holds nothing', true);
+  limitsOff(); // this run makes many jobs from one address; put back at the end (and by abort)
   // While it runs, a job that is not this run's means someone else is using the app: stop at once, touching nothing of theirs.
   let strangers = 0;
   setInterval(() => {
@@ -604,6 +605,7 @@ void crashTour;
   const secrets = db('SELECT s.preimage FROM slices s JOIN jobs j ON j.id = s.job_id WHERE j.tech_name = ?', [TAG]).map((r) => r.preimage);
   expect(`none of this run's ${secrets.length} real slice secrets ever appeared in an API response (searched for the values, not a word)`, secrets.length >= 100 && !seen.some((s) => secrets.some((x) => s.includes(x) || s.includes(x.replace(/^0x/, '')))));
   restoreSettings();
+  limitsBack();
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed${failed.length ? `; FAILED: ${failed.map((f) => f.name).join('; ')}` : ''}`);

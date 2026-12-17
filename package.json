@@ -1,6 +1,6 @@
 {
   "name": "vouch",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,10 @@
     "deploy": "bash scripts/deploy.sh",
     "check:slice2": "node scripts/check-slice2.mjs",
     "check:slice3": "node scripts/check-slice3.mjs",
-    "audit:locks": "node scripts/audit-locks.mjs"
+    "audit:locks": "node scripts/audit-locks.mjs",
+    "check:slice4": "node scripts/check-slice4.mjs",
+    "alert:set": "node scripts/set-alert.mjs",
+    "alert:test": "node scripts/test-alert.mjs"
   },
   "dependencies": {
     "@noble/hashes": "^2.5.0",

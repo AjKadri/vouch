@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, fmtClock, fmtDur, usePoll } from './api';
 import { Slices, TestNotice, type SliceV } from './Slices';
 import { techEnding, type Ending } from './endings';
-import { copyText, shareMessage, shareMode, whatsappUrl, whatsappWebUrl, TECH_KEY } from './share';
+import { copyText, shareMessage, shareMode, whatsappUrl, whatsappWebUrl, TECH_KEY, TECH_NAME_KEY } from './share';
 
 type LateReq = { status: string; askedAt: number; moveMs: number; originalClosesAt: number; newClosesAt: number | null } | null;
 type TechJob = Ending & {
@@ -22,6 +22,9 @@ export function Tech({ token }: { token: string }) {
 
   // Remember this job on this device, so the home page can lead back to it.
   useEffect(() => { try { localStorage.setItem(TECH_KEY, JSON.stringify({ token })); } catch { /* private mode: the page's own address still works */ } }, [token]);
+
+  // And the technician's name, for the next job's form.
+  useEffect(() => { if (j?.techName) try { localStorage.setItem(TECH_NAME_KEY, j.techName); } catch { /* private mode */ } }, [j?.techName]);
 
   if (error && !j) return <main><div className="error">{error}</div></main>;
   if (!j) return <main>Loading…</main>;
@@ -156,6 +159,7 @@ export function Tech({ token }: { token: string }) {
           <span className={`badge ${j.state === 'done' ? 'done' : ''}`}>{j.state === 'done' ? 'Finished' : 'Settling'}</span>
           <p>{techEnding(j, j.customerName)}</p>
           <p><b>{j.paid} CKB</b> paid to {j.customerName} · <b>{j.returned} CKB</b> returned to you</p>
+          {j.state === 'done' && <div className="actions"><a className="button" href="/">Create a new job</a></div>}
         </div>
       )}
 

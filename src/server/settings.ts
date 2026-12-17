@@ -11,7 +11,7 @@ const DEFAULTS = {
   visitor_active_max: 1,      // active bonds per visitor
   visitor_daily_max: 20,      // jobs per visitor in 24 hours
   ip_active_max: 8,           // active bonds per network address (mobile networks share one address between many people)
-  ip_daily_max: 20,           // jobs per network address in 24 hours
+  ip_daily_max: 100,          // jobs per network address in 24 hours
   ip_requests_per_minute: 300,// API requests per network address; one open page uses 60
   lock_delay_ms: 0,           // fault hook for the checks: wait this long after locking each slice
   lock_fail_after: 0,         // fault hook for the checks: if above 0, fail locking after this many slices

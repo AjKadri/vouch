@@ -236,17 +236,17 @@ describe('guest limits', () => {
     expect(other.status).toBe(503);
     expect(other.message).toMatch(/full right now/);
   });
-  it('twenty jobs a day per network address', async () => {
+  it('a hundred jobs a day per network address', async () => {
     const f = await fresh();
     f.db.prepare("INSERT INTO settings (key, value) VALUES ('visitor_daily_max', '99'), ('ip_active_max', '99')").run();
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 100; i++) {
       const j = await f.jobs.createJob({ ...input }, o(`d${i}`, 'busy'));
       f.jobs.withdraw(j.techToken);
       await settle(f, j.id);
     }
     const e = await f.jobs.createJob({ ...input }, o('d-last', 'busy')).catch((x) => x);
     expect(e.status).toBe(429);
-    expect(e.message).toMatch(/your network has reached the limit of 20 jobs in 24 hours\. You can create another in 2[34] hours/);
+    expect(e.message).toMatch(/your network has reached the limit of 100 jobs in 24 hours\. You can create another in 2[34] hours/);
   });
   it('a visitor with a bond locked is told what to do and by when, for each state the job can be in', async () => {
     const f = await fresh();

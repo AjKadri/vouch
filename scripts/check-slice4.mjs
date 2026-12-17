@@ -327,7 +327,7 @@ async function release(jobs) { for (const j of jobs) await done(j, 90_000); }
     const third = await newJob(V);
     expect('a third job in a day (limit lowered to 2 for this test): 429 with a clear message', third.status === 429 && /limit of 2 jobs/.test(third.json.error) && /again in \d+ hours?/.test(third.json.error) && third.json.retryAfterSeconds > 23 * 3600, third.json.error);
     restoreSettings();
-    expect('the real limits are what ships: 1 active, 20 a day per visitor; 8 active, 20 a day per address', db("SELECT COUNT(*) AS c FROM settings WHERE key IN ('visitor_active_max','visitor_daily_max','ip_active_max','ip_daily_max')")[0].c === 0);
+    expect('the real limits are what ships: 1 active, 20 a day per visitor; 8 active, 100 a day per address', db("SELECT COUNT(*) AS c FROM settings WHERE key IN ('visitor_active_max','visitor_daily_max','ip_active_max','ip_daily_max')")[0].c === 0);
   }
 
   // ═════════ 10. Fill the channels ═════════

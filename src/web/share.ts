@@ -57,8 +57,8 @@ export async function copyText(text: string): Promise<boolean> {
 }
 
 /** The arrival-window choices on the create page. */
-export const WINDOW_CHOICES: { minutes: number; label: string; hint?: string }[] = [
-  { minutes: 1, label: '1 minute (quick try)', hint: 'The clock starts the moment the customer accepts, so be ready.' },
+export const WINDOW_CHOICES: { minutes: number; label: string }[] = [
+  { minutes: 1, label: '1 minute (quick try)' },
   { minutes: 15, label: '15 minutes' },
   { minutes: 30, label: '30 minutes' },
   { minutes: 60, label: '60 minutes' },
@@ -66,4 +66,5 @@ export const WINDOW_CHOICES: { minutes: number; label: string; hint?: string }[]
 
 /** Where the technician's own page is remembered on this device, so the home page can lead back to a job in progress. */
 export const TECH_KEY = 'vouch_tech_job';
+export const TECH_NAME_KEY = 'vouch_tech_name';
 export const custKey = (id: string) => `vouch_c_${id}`;

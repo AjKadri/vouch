@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { api, atLocalTime } from './api';
 import { TestNotice } from './Slices';
-import { TECH_KEY, WINDOW_CHOICES } from './share';
+import { TECH_KEY, TECH_NAME_KEY, WINDOW_CHOICES } from './share';
 
 export function Create() {
-  const [techName, setTechName] = useState('');
+  // Filled in from the last job on this device, so "Create a new job" doesn't ask for it again.
+  const [techName, setTechName] = useState(() => { try { return localStorage.getItem(TECH_NAME_KEY) ?? ''; } catch { return ''; } });
   const [customerName, setCustomerName] = useState('');
   const [kind, setKind] = useState<'relative' | 'fixed'>('relative');
   const [minutes, setMinutes] = useState(15);
@@ -59,32 +60,27 @@ export function Create() {
         <label htmlFor="cn">Customer's name</label>
         <input id="cn" type="text" value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Mrs Okoye" maxLength={60} required />
 
-        <fieldset className="choices">
-          <legend>Arrival window</legend>
-          {WINDOW_CHOICES.map((c) => (
-            <label key={c.minutes} className="choice">
-              <input type="radio" name="window" checked={kind === 'relative' && minutes === c.minutes} onChange={() => { setKind('relative'); setMinutes(c.minutes); }} />
-              <span><b>{c.label}</b>{c.hint && <small>{c.hint}</small>}</span>
-            </label>
-          ))}
-          <label className="choice">
-            <input type="radio" name="window" checked={kind === 'fixed'} onChange={() => setKind('fixed')} />
-            <span><b>By a fixed time today</b> <input type="time" aria-label="Arrival time" value={time} disabled={kind !== 'fixed'} onChange={(e) => setTime(e.target.value)} style={{ width: 'auto', marginLeft: 6 }} /></span>
-          </label>
-          <p className="muted" style={{ margin: '4px 0 0' }}>A window of minutes starts when the customer taps Accept.</p>
-        </fieldset>
+        <label htmlFor="win">Arrival window</label>
+        <div className="row">
+          <label className="opt"><input type="radio" checked={kind === 'relative'} onChange={() => setKind('relative')} /> Within</label>
+          <select id="win" value={minutes} disabled={kind !== 'relative'} onChange={(e) => setMinutes(Number(e.target.value))} style={{ width: 'auto' }}>
+            {WINDOW_CHOICES.map((c) => <option key={c.minutes} value={c.minutes}>{c.label}</option>)}
+          </select>
+          <span className="muted" style={{ alignSelf: 'center' }}>of the customer accepting</span>
+        </div>
+        <div className="row">
+          <label className="opt"><input type="radio" checked={kind === 'fixed'} onChange={() => setKind('fixed')} /> By a fixed time today</label>
+          <input type="time" aria-label="Arrival time" value={time} disabled={kind !== 'fixed'} onChange={(e) => setTime(e.target.value)} style={{ width: 'auto' }} />
+        </div>
 
-        <fieldset className="choices">
-          <legend>Pay the customer</legend>
-          <label className="choice">
-            <input type="radio" name="pay" checked={payEvery === 'minute'} onChange={() => setPayEvery('minute')} />
-            <span><b>Every minute I'm late</b></span>
-          </label>
-          <label className="choice">
-            <input type="radio" name="pay" checked={payEvery === '10s'} onChange={() => setPayEvery('10s')} />
-            <span><b>Every 10 seconds I'm late</b><small>Quick to see in action.</small></span>
-          </label>
-        </fieldset>
+        <label htmlFor="pay">Pay the customer</label>
+        <select id="pay" value={payEvery} onChange={(e) => setPayEvery(e.target.value as 'minute' | '10s')}>
+          <option value="minute">Every minute I'm late</option>
+          <option value="10s">Every 10 seconds I'm late</option>
+        </select>
+        <p style={{ margin: '4px 0 0' }}>
+          <button type="button" className="linklike" onClick={() => { setKind('relative'); setMinutes(1); setPayEvery('10s'); }}>Just trying it? Use quick settings</button>
+        </p>
         <p className="muted">The bond is 10 test CKB, locked as 10 slices of 1 CKB. Whatever isn't paid comes back to you.</p>
         {error && <div className="error" role="alert">{error}</div>}
         <button type="submit" disabled={busy}>{busy ? 'Locking the bond…' : 'Lock the bond and get a link'}</button>

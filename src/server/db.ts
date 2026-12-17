@@ -87,5 +87,7 @@ export function tx<T>(fn: () => T): T {
 }
 
 // Databases created by Slice 2 lack the downtime column.
-if (!(db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).some((c) => c.name === 'downtime_ms'))
-  db.exec('ALTER TABLE jobs ADD COLUMN downtime_ms INTEGER NOT NULL DEFAULT 0');
+const jobColumns = (db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map((c) => c.name);
+if (!jobColumns.includes('downtime_ms')) db.exec('ALTER TABLE jobs ADD COLUMN downtime_ms INTEGER NOT NULL DEFAULT 0');
+// Per-job offer limit, set only by the checks, so a check never changes how long anyone else's offer lasts.
+if (!jobColumns.includes('offer_ttl_ms')) db.exec('ALTER TABLE jobs ADD COLUMN offer_ttl_ms INTEGER');

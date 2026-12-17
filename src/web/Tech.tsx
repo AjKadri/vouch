@@ -11,8 +11,8 @@ const RESULT: Record<string, string> = {
   on_time: 'You arrived on time. The whole bond came back to you.',
   late: 'You arrived late. The customer was paid for the time they waited and the rest came back to you.',
   no_show: 'All 10 slices were paid and you had not arrived, so this is a no-show.',
-  declined: 'The customer declined, so the whole bond came back to you.',
-  expired: 'The bond could not be locked, so nothing was held.',
+  declined: 'The customer declined this job.',
+  expired: 'This job ended before you arrived, or its bond could not be held. What was paid and what came back is shown below.',
 };
 
 export function Tech({ token }: { token: string }) {

@@ -31,8 +31,30 @@ console.log(JSON.stringify(out));`;
   const out = ssh('runuser -u vouch -- node --disable-warning=ExperimentalWarning -', script);
   return JSON.parse(out.trim().split('\n').pop());
 }
-export const setSetting = (k, v) => db('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [k, String(v)]);
-export const unsetSetting = (k) => db('DELETE FROM settings WHERE key = ?', [k]);
+// Settings are global to the app. The checks change only the ones they name, remember what each held before,
+// and put exactly those back, so a real operator setting (such as the alert address) is never wiped.
+const touched = new Map();
+export function setSetting(k, v) {
+  if (!touched.has(k)) touched.set(k, db('SELECT value FROM settings WHERE key = ?', [k])[0]?.value);
+  db('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [k, String(v)]);
+}
+export function restoreSettings(run = db) {
+  for (const [k, prev] of touched) {
+    if (prev === undefined) run('DELETE FROM settings WHERE key = ?', [k]);
+    else run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [k, prev]);
+  }
+  touched.clear();
+}
+
+/**
+ * After an aborted run: end the unfinished jobs THIS run created, and only those. Every job a check creates carries the
+ * run's own name tag, so nobody else's job can match. Nothing is paid that wasn't due: the job is moved past its limit.
+ */
+export function cleanupStuck(tag, run = db) {
+  if (!tag) return;
+  run("UPDATE jobs SET created_at = created_at - 46800000 WHERE tech_name = ? AND state IN ('accepted','late')", [tag]);
+  run("UPDATE jobs SET offered_at = offered_at - 86400000 WHERE tech_name = ? AND state = 'offered'", [tag]);
+}
 
 export function rpcOn(port) {
   return async (method, params = {}) => {
@@ -70,11 +92,4 @@ export class Browser {
     let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
     return { status: res.status, json, text };
   }
-}
-
-/** After an aborted run: end every unfinished test job the safe way (nothing is paid that wasn't due). */
-export function cleanupStuck() {
-  for (const k of ['offer_ttl_ms', 'refill_below', 'refill_amount', 'alert_below', 'alert_url', 'crash_point']) unsetSetting(k);
-  db("UPDATE jobs SET created_at = created_at - 46800000 WHERE state IN ('accepted','late')");
-  db("UPDATE jobs SET offered_at = offered_at - 86400000 WHERE state = 'offered'");
 }

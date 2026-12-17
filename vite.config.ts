@@ -6,5 +6,5 @@ export default defineConfig({
   plugins: [react()],
   build: { outDir: '../../dist/web', emptyOutDir: true },
   server: { proxy: { '/api': 'http://127.0.0.1:18400' } },
-  test: { root: '.', include: ['test/**/*.test.ts'] },
+  test: { root: '.', include: ['test/**/*.test.ts'], setupFiles: ['test/setup.ts'] },
 });

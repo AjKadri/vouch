@@ -2,12 +2,15 @@
 // Kills and stops only Vouch's own services (vouch-app, vouch-tech, vouch-cust) and edits only Vouch's own database.
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { startTunnel, sleep, ssh, db, setSetting, unsetSetting, rpcOn, readNode, Browser, cleanupStuck } from './lib.mjs';
+import { randomBytes } from 'node:crypto';
+import { startTunnel, sleep, ssh, db, setSetting, restoreSettings, rpcOn, readNode, Browser, cleanupStuck } from './lib.mjs';
 
 const P = { app: 29400, tech: 29227, cust: 29327 };
-const ALERT_SERVER_PORT = 19999, ALERT_SERVER_VIA = 18999;
+const ALERT_SERVER_PORT = 19999, ALERT_SERVER_VIA = 18997;
 startTunnel(P, ['-R', `${ALERT_SERVER_VIA}:127.0.0.1:${ALERT_SERVER_PORT}`]);
 const tech = rpcOn(P.tech), cust = rpcOn(P.cust);
+// Every job this run creates carries this name, so cleanup and the watchdog can tell its jobs from anyone else's.
+const TAG = `Check ${randomBytes(4).toString('hex')}`;
 const BASE = `http://127.0.0.1:${P.app}`;
 
 // Clock arithmetic copied from src/server/clock.ts, so the check does not trust the code it checks.
@@ -17,6 +20,12 @@ const due = (elapsed, every) => (elapsed <= 0 ? 0 : Math.min(10, Math.floor(elap
 const t0 = Date.now();
 const log = (...a) => console.log(`[+${String(Math.round((Date.now() - t0) / 1000)).padStart(4)}s]`, ...a);
 const results = [];
+/** End this run's own unfinished jobs and put back only the settings it changed. Never touches anyone else's. */
+function abort(code) {
+  try { cleanupStuck(TAG); restoreSettings(); console.error('this run\'s unfinished jobs were ended and its settings restored'); } catch (e) { console.error('cleanup failed:', e.message); }
+  process.exit(code);
+}
+process.on('SIGINT', () => abort(130));
 function expect(name, ok, detail) {
   results.push({ name, ok });
   console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`);
@@ -39,13 +48,15 @@ async function nodesReady() {
 class Job {
   constructor(over = {}) { this.tech = new Browser(BASE); this.cust = new Browser(BASE); this.over = over; }
   async create() {
-    const r = await api(this.tech, '/api/jobs', { techName: 'Check Tech', customerName: 'Check Customer', payEvery: 'minute', window: { kind: 'relative', minutes: 1 }, ...this.over });
+    const r = await api(this.tech, '/api/jobs', { techName: TAG, customerName: 'Check Customer', payEvery: 'minute', window: { kind: 'relative', minutes: 1 }, ...this.over });
     if (r.status !== 201) throw new Error(`create failed ${r.status} ${r.text}`);
     this.id = r.json.id; this.token = r.json.techToken;
     this.offer = (await api(this.cust, `/api/c/${this.id}`)).json;
     this.hashes = this.offer.slices.map((s) => s.hash);
     return this;
   }
+  /** A limit for this one offer only. The default for everyone else is left alone. */
+  async setOfferLimit(ms) { db('UPDATE jobs SET offer_ttl_ms = ? WHERE id = ? AND tech_name = ?', [ms, this.id, TAG]); this.offer = await this.custView(); }
   async accept(b = this.cust) { return api(b, `/api/c/${this.id}/accept`, {}); }
   async acceptOk() { const r = await this.accept(); if (r.status !== 200) throw new Error(`accept failed ${r.status} ${r.text}`); this.closes = r.json.closesAt; this.skew = r.json.serverNow - Date.now(); return this; }
   view = async () => (await api(this.tech, `/api/t/${this.token}`)).json;
@@ -96,8 +107,22 @@ void crashTour;
   const sum = (n, f) => n.channels.reduce((a, c) => a + c[f], 0);
   const total0 = sum(R, 'local') + sum(Rc, 'local');
   log(`start: tech local ${sum(R, 'local')} CKB, cust local ${sum(Rc, 'local')} CKB (together ${total0}); live locks tech ${R.tlcs} / cust ${Rc.tlcs}`);
-  expect('start: nothing is locked on either node, and the app holds nothing', R.tlcs === 0 && Rc.tlcs === 0 && (await status()).heldSlices === 0);
-  for (const k of ['offer_ttl_ms', 'refill_below', 'refill_amount', 'alert_below', 'alert_url', 'crash_point']) unsetSetting(k);
+  // This check may only ever touch jobs it created. If anything else is unfinished, stop before changing anything.
+  const foreign = db("SELECT id, state FROM jobs WHERE state != 'done'");
+  if (R.tlcs !== 0 || Rc.tlcs !== 0 || foreign.length || (await status()).heldSlices !== 0) {
+    console.error(`REFUSING TO RUN: something is already held or unfinished (${R.tlcs} locks on tech, ${Rc.tlcs} on cust, ${foreign.length} unfinished jobs). This check only touches jobs it creates, so it will not start. Nothing was changed.`);
+    process.exit(3);
+  }
+  expect('start: nothing is locked on either node, and the app holds nothing', true);
+  // While it runs, a job that is not this run's means someone else is using the app: stop at once, touching nothing of theirs.
+  let strangers = 0;
+  setInterval(() => {
+    try {
+      const other = db("SELECT id FROM jobs WHERE state != 'done' AND tech_name != ?", [TAG]);
+      strangers = other.length ? strangers + 1 : 0;
+      if (strangers >= 2) { console.error(`ABORTING: another user's job appeared (${other[0].id}). Ending only this run's own jobs.`); abort(4); }
+    } catch {}
+  }, 15_000).unref();
 
   if (!process.env.ONLY_FUNDS) { // ONLY_FUNDS=1 skips to the funds phase while developing
   // ═════════ 1. Technician's name is required ═════════
@@ -115,11 +140,11 @@ void crashTour;
   }
 
   // ═════════ 2. An offer nobody accepts is returned, and frees its space ═════════
-  console.log('\n== An offer nobody accepts returns by itself (limit set to 30 s for this check)');
+  console.log('\n== An offer nobody accepts returns by itself (limit of 30 s on this one offer)');
   {
-    setSetting('offer_ttl_ms', 30_000);
     const before = await status();
     const j = await new Job().create();
+    await j.setOfferLimit(30_000);
     const mid = await status();
     const cu = await readNode(cust);
     log(`offer made: held slices ${before.heldSlices} -> ${mid.heldSlices}; cust holds ${cu.tlcs} locks; offer expires at ${new Date(j.offer.offerExpiresAt).toISOString().slice(11, 19)}Z`);
@@ -134,7 +159,6 @@ void crashTour;
     expect('its space is free again: held slices back to where they were, no locks on either node', after.heldSlices === before.heldSlices && te2.tlcs === 0 && cu2.tlcs === 0);
     const late = await j.accept();
     expect('accepting the expired offer is refused', late.status === 409 || late.status === 410, `${late.status} ${late.json.error}`);
-    unsetSetting('offer_ttl_ms');
   }
 
   // ═════════ parallel group ═════════
@@ -213,7 +237,7 @@ void crashTour;
       const v = await k.done(90_000);
       log(`arrival race ${i + 1} (${off >= 0 ? '+' : ''}${off} ms around the due time): arrive ${codes[0]}, arrive again ${codes[1]}, "not me" ${codes[2]} -> ${v.result}, ${v.paid} paid`);
       const wins = (codes[0] === 200 ? 1 : 0) + (codes[1] === 200 ? 1 : 0) + (codes[2] === 200 ? 1 : 0);
-      expect(`race ${i + 1}: three requests at once produce exactly one final result`, wins === 1 && ['late', 'declined'].includes(v.result), `statuses ${codes.join('/')}`);
+      expect(`race ${i + 1}: three requests at once produce exactly one final result, and the other device's "this wasn't me" is refused (403 while the job is open, 409 once the arrival has finished it)`, wins === 1 && v.result === 'late' && (codes[2] === 403 || codes[2] === 409), `statuses ${codes.join('/')}`);
       await verifyDone(`race ${i + 1}`, k, v);
     }));
   })();
@@ -246,13 +270,40 @@ void crashTour;
     for (const [n, j] of [['A', A], ['B', B], ['C', C], ['D', D]]) await verifyDone(`wrong-codes job ${n}`, j, await j.done(60_000), 0);
   })();
 
-  await Promise.all([twelveHours, noShow, fixed, races, codes]);
+
+  // an accepted job can't be cancelled or changed by any browser that didn't accept it (REVIEW.md finding 1)
+  const protectedJob = (async () => {
+    const j = await new Job({ payEvery: '10s', window: { kind: 'relative', minutes: 1 } }).create();
+    await j.acceptOk();
+    const attempts = async () => {
+      const other = new Browser(BASE), forged = new Browser(BASE);
+      forged.jar[`vc_${j.id}`] = 'not-the-secret';
+      return [(await api(other, `/api/c/${j.id}/decline`, {})).status, (await api(j.tech, `/api/c/${j.id}/decline`, {})).status, (await api(forged, `/api/c/${j.id}/decline`, {})).status, (await api(j.cust, `/api/c/${j.id}/decline`, {})).status];
+    };
+    const snap = async () => { const v = await j.view(); return JSON.stringify({ state: v.state, result: v.result, closesAt: v.closesAt, slices: v.slices.map((s) => s.state === 'paid' ? 'paid' : s.state === 'paying' ? 'paying' : s.state) }); };
+    const before = await snap();
+    const early = await attempts();
+    const otherView = (await api(new Browser(BASE), `/api/c/${j.id}`)).json;
+    log(`accepted job, cancel attempts from a stranger, the technician, a forged cookie and the accepting browser: ${early.join(', ')}`);
+    expect('accepted job: a cancel from any browser that didn\'t accept is refused (403), and the accepting browser is told it isn\'t available yet (409)', early.join() === '403,403,403,409');
+    expect('accepted job: the job, clock and slices are unchanged by those requests', (await snap()) === before);
+    expect('accepted job: another browser sees "accepted elsewhere" and no code', otherView.state === 'accepted_elsewhere' && !('code' in otherView));
+    await j.sleepUntil(j.closes + 25_000);
+    const late = await attempts();
+    const v = await j.view();
+    expect('accepted job, late: the same requests are still refused and nothing is returned', late.join() === '403,403,403,409' && v.state === 'late' && v.result === null && v.closesAt === j.closes && v.slices.every((s) => s.state !== 'returned'));
+    const r = await j.arrive();
+    expect('accepted job: the real arrival still works afterwards', r.status === 200);
+    await verifyDone('protected job', j, await j.done(120_000));
+  })();
+
+  await Promise.all([twelveHours, noShow, fixed, races, codes, protectedJob]);
 
   // ═════════ 3. Vouch itself goes down ═════════
   console.log('\n== Vouch is force-killed and kept down for 2 minutes while technicians are late (offer limit 100 s, so one offer runs out while Vouch is down)');
   {
-    setSetting('offer_ttl_ms', 100_000);
-    const X = await new Job().create(); // never accepted: must still come back, though the app is down when its time runs out
+    const X = await new Job().create(); // never accepted
+    await X.setOfferLimit(100_000); // must still come back, though the app is down when its time runs out
     const S = await new Job({ payEvery: '10s', window: { kind: 'relative', minutes: 1 } }).create();
     await S.acceptOk();
     await sleep(4000);
@@ -283,7 +334,6 @@ void crashTour;
     const xv = await X.done(60_000);
     expect('an offer whose time ran out while Vouch was down is `expired` and returned after the restart', xv.result === 'expired');
     await verifyDone('offer that expired during downtime', X, xv, 0);
-    unsetSetting('offer_ttl_ms');
     // Arrive at a known effective lateness
     const arriveAt = async (j, effMs) => { const v = await j.view(); j.skew = v.serverNow - Date.now(); await j.sleepUntil(v.closesAt + effMs); return j.arrive(); };
     const [rs, rm] = await Promise.all([arriveAt(S, 25_000), arriveAt(M, 65_000)]);
@@ -373,6 +423,77 @@ void crashTour;
     await verifyDone('after the kills', j, v);
   }
 
+
+  // ═════════ 5b. Slow locking, on the real nodes (REVIEW.md finding 2) ═════════
+  console.log('\n== Slow locking: a bond that takes over 2 minutes to lock, then fails, then is cut short by a kill');
+  {
+    const row = (name) => db('SELECT id, state, created_at FROM jobs WHERE tech_name = ? AND customer_name = ?', [TAG, name])[0];
+    const sliceRows = (id) => db('SELECT n, hash, state FROM slices WHERE job_id = ? ORDER BY n', [id]);
+    const notFound = (e) => /not found/i.test(e.message);
+    const nodeSays = async (hash) => {
+      const inv = await cust('get_invoice', { payment_hash: hash }).then((r) => r.status, (e) => { if (notFound(e)) return 'NotFound'; throw e; });
+      const pay = await tech('get_payment', { payment_hash: hash }).then((r) => r.status, (e) => { if (notFound(e)) return 'NotFound'; throw e; });
+      return { inv, pay };
+    };
+    const ledgerTech = (id) => db("SELECT COALESCE(SUM(delta),0) AS t FROM ledger WHERE job_id = ? AND party = 'tech'", [id])[0].t;
+    const body = (name) => ({ techName: TAG, customerName: name, payEvery: 'minute', window: { kind: 'relative', minutes: 15 } });
+    const afterAge = async (name, ms) => { for (;;) { const r = row(name); if (r && Date.now() - r.created_at >= ms) return r; await sleep(1500); } };
+
+    // (a) slow, but it works: the sweep must leave it alone
+    setSetting('lock_delay_ms', 14_000);
+    const a = api(new Browser(BASE), '/api/jobs', body('slow-ok'));
+    const midA = await afterAge('slow-ok', 125_000);
+    const heldMid = (await readNode(cust)).hashes;
+    const lockedMid = sliceRows(midA.id).filter((s) => heldMid.has(s.hash)).length;
+    log(`slow-ok: ${Math.round((Date.now() - midA.created_at) / 1000)} s old, state ${midA.state}, ${lockedMid} of 10 slices locked so far`);
+    expect('slow lock: at over 2 minutes old the job is still `locking` (not swept away) with slices still going in', midA.state === 'locking' && lockedMid >= 8 && lockedMid <= 10);
+    const resA = await a;
+    expect('slow lock: it finishes locking and is offered', resA.status === 201, `${resA.status}`);
+    const jobA = row('slow-ok');
+    const heldA = (await readNode(cust)).hashes;
+    expect('slow lock: all 10 slices are held on the nodes and none was cancelled', sliceRows(jobA.id).every((s) => s.state === 'held' && heldA.has(s.hash)));
+    restoreSettings();
+    await api(new Browser(BASE), `/api/c/${jobA.id}/decline`, {});
+    await waitFor(() => row('slow-ok').state === 'done', 'slow-ok done', 90_000, 1000);
+    expect('slow lock: declining it returns the bond once: ledger +10 for the technician, nothing locked', ledgerTech(jobA.id) === 10 && (await readNode(tech)).tlcs === 0);
+
+    // (b) slow, then it fails: the bond comes back once, and nothing stays locked
+    setSetting('lock_delay_ms', 25_000); setSetting('lock_fail_after', 6);
+    const b = api(new Browser(BASE), '/api/jobs', body('slow-fail'));
+    const midB = await afterAge('slow-fail', 125_000);
+    log(`slow-fail: ${Math.round((Date.now() - midB.created_at) / 1000)} s old, state ${midB.state}`);
+    expect('slow lock that will fail: still `locking` at over 2 minutes, not abandoned early', midB.state === 'locking');
+    const resB = await b;
+    restoreSettings();
+    expect('slow lock that fails: the person is told nothing is held (502)', resB.status === 502 && /nothing is held/.test(resB.json.error), `${resB.status} ${resB.json.error}`);
+    const jobB = row('slow-fail');
+    await waitFor(() => row('slow-fail').state === 'done', 'slow-fail done', 120_000, 1000);
+    const sB = sliceRows(jobB.id);
+    const says = await Promise.all(sB.map((s) => nodeSays(s.hash)));
+    const tlcB = [(await readNode(tech)).tlcs, (await readNode(cust)).tlcs];
+    log(`slow-fail: ${sB.filter((s) => s.state === 'returned').length}/10 returned; nodes say ${says.map((x) => `${x.inv}/${x.pay}`).join(' ')}; ledger technician +${ledgerTech(jobB.id)}; locks left ${tlcB.join('/')}`);
+    expect('slow lock that fails: all 10 returned, and the ledger credits the technician exactly once (+10)', sB.every((s) => s.state === 'returned') && ledgerTech(jobB.id) === 10);
+    expect('slow lock that fails: nothing stays locked on either node, and no invoice is left able to be paid', tlcB[0] === 0 && tlcB[1] === 0 && says.every((x) => ['Cancelled', 'NotFound', 'Expired'].includes(x.inv) && ['Failed', 'NotFound'].includes(x.pay)));
+
+    // (c) the app is killed while locking
+    setSetting('lock_delay_ms', 20_000);
+    const c = api(new Browser(BASE), '/api/jobs', body('slow-kill')).then((r) => r.status, () => 'connection lost');
+    const midC = await afterAge('slow-kill', 50_000);
+    const heldC = (await readNode(cust)).hashes;
+    const lockedC = sliceRows(midC.id).filter((s) => heldC.has(s.hash)).length;
+    ssh(`kill -9 ${unit('vouch-app').MainPID}`);
+    log(`slow-kill: app force-killed ${Math.round((Date.now() - midC.created_at) / 1000)} s into locking`);
+    log(`slow-kill: the request ended with: ${await c}`);
+    restoreSettings();
+    await appUp();
+    await waitFor(() => row('slow-kill').state === 'done', 'slow-kill done', 120_000, 1000);
+    const jobC = row('slow-kill');
+    const sC = sliceRows(jobC.id);
+    const saysC = await Promise.all(sC.map((s) => nodeSays(s.hash)));
+    const tlcC = [(await readNode(tech)).tlcs, (await readNode(cust)).tlcs];
+    log(`slow-kill: after restart ${sC.filter((s) => s.state === 'returned').length}/10 returned; locks left ${tlcC.join('/')}; ledger technician +${ledgerTech(jobC.id)}`);
+    expect('app killed mid-locking: on restart the bond is returned, once, and nothing stays locked', lockedC >= 1 && lockedC <= 9 && sC.every((s) => s.state === 'returned') && ledgerTech(jobC.id) === 10 && tlcC[0] === 0 && tlcC[1] === 0 && saysC.every((x) => ['Cancelled', 'NotFound', 'Expired'].includes(x.inv)));
+  }
   } // end of phases 1-5
 
   // ═════════ 6. Low balance: refill, crash safety, alert ═════════
@@ -419,7 +540,7 @@ void crashTour;
       expect(`${point}: after the crash and restart the refill happened exactly once (1 row, +1 CKB to tech, -1 CKB from cust)`,
         rows2.length === 1 && rows2[0].state === 'done' && sumA(b.tech) === sumA(a.tech) + 1 && sumA(b.cust) === sumA(a.cust) - 1);
     }
-    unsetSetting('refill_amount'); unsetSetting('refill_below');
+    restoreSettings();
 
     // alert
     const posts = [];
@@ -442,14 +563,14 @@ void crashTour;
     const hv = await H.done(60_000);
     expect('alert: a running job still finishes while new jobs are paused', arr.status === 200 && hv.result === 'on_time');
     await verifyDone('job finished during the alert', H, hv, 0);
-    setSetting('alert_below', 200); unsetSetting('refill_below');
+    restoreSettings(); // alert level and refill threshold back to what they were
     await waitFor(async () => (await status()).paused === false, 'alert cleared', 30_000, 1000);
     const again = new Job();
     await again.create();
     expect('alert: when funds are enough again, new jobs work again, and no second alert was sent', db('SELECT COUNT(*) AS n FROM alerts')[0].n === a0 + 1 && posts.length === 1);
     await api(again.cust, `/api/c/${again.id}/decline`, {});
     await verifyDone('job after the alert cleared', again, await again.done(60_000), 0);
-    unsetSetting('alert_url'); unsetSetting('alert_below');
+    restoreSettings();
     srv.close();
   }
 
@@ -480,9 +601,11 @@ void crashTour;
   expect('the app has no unfinished job, slice or refill', unfinished.j === 0 && unfinished.s === 0 && unfinished.r === 0, JSON.stringify(unfinished));
   const dups = db("SELECT job_id, reason, COUNT(*) AS c FROM ledger WHERE reason LIKE 'slice%' GROUP BY job_id, reason HAVING c > 1");
   expect('no slice was credited twice, anywhere, in the whole database', dups.length === 0);
-  expect('no preimage ever appeared in an API response', !seen.some((s) => /preimage/i.test(s)));
+  const secrets = db('SELECT s.preimage FROM slices s JOIN jobs j ON j.id = s.job_id WHERE j.tech_name = ?', [TAG]).map((r) => r.preimage);
+  expect(`none of this run's ${secrets.length} real slice secrets ever appeared in an API response (searched for the values, not a word)`, secrets.length >= 100 && !seen.some((s) => secrets.some((x) => s.includes(x) || s.includes(x.replace(/^0x/, '')))));
+  restoreSettings();
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed${failed.length ? `; FAILED: ${failed.map((f) => f.name).join('; ')}` : ''}`);
   process.exit(failed.length ? 1 : 0);
-})().catch((e) => { console.error('CHECK ABORTED:', e); try { cleanupStuck(); console.error('unfinished test jobs were ended and settings restored'); } catch {} process.exit(2); });
+})().catch((e) => { console.error('CHECK ABORTED:', e); abort(2); });

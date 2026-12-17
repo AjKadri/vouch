@@ -6,6 +6,8 @@ const DEFAULTS = {
   refill_amount: 100,         // CKB per refill, never more than cust can spare on that channel
   alert_below: 200,           // CKB: alert and stop new jobs when tech's total spendable funds stay below this
   offer_ttl_ms: 15 * 60_000,  // an unaccepted offer returns its bond after this long
+  lock_delay_ms: 0,           // fault hook for the checks: wait this long after locking each slice
+  lock_fail_after: 0,         // fault hook for the checks: if above 0, fail locking after this many slices
 } as const;
 export type NumKey = keyof typeof DEFAULTS;
 

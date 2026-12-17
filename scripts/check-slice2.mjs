@@ -1,6 +1,7 @@
 // Slice 2 check. Drives the hosted app and compares what it says with what the two Fiber nodes say.
 // Reaches the server through an SSH tunnel (the app and node RPC ports are localhost-only on the server).
 import { spawn } from 'node:child_process';
+import { db as appDb } from './lib.mjs';
 
 const HOST = process.env.VOUCH_HOST ?? 'myvps';
 const P = { app: 28400, tech: 28227, cust: 28327 };
@@ -97,7 +98,13 @@ async function nodeTruth(job) {
   log('app health', JSON.stringify(health));
   const before = await nodes();
   log(`nodes before: tech local ${total(before, 'tech', 'local')} CKB, locked out ${total(before, 'tech', 'offered')}, live TLCs ${before.tech.reduce((a, c) => a + c.tlcs, 0)}; cust local ${total(before, 'cust', 'local')} CKB, locked in ${total(before, 'cust', 'received')}, live TLCs ${before.cust.reduce((a, c) => a + c.tlcs, 0)}`);
-  expect('start: nothing is locked on either node', total(before, 'tech', 'offered') === 0 && total(before, 'cust', 'received') === 0);
+  // This check only touches jobs it creates, and changes nothing if anything else is held or unfinished.
+  const others = appDb("SELECT id FROM jobs WHERE state != 'done'");
+  if (total(before, 'tech', 'offered') !== 0 || total(before, 'cust', 'received') !== 0 || others.length) {
+    console.error(`REFUSING TO RUN: something is already held or unfinished (${others.length} unfinished jobs). Nothing was changed.`);
+    process.exit(3);
+  }
+  expect('start: nothing is locked on either node', true);
 
   // Fixed time that can't finish within 12 hours
   console.log('\n-- Fixed time that cannot finish within 12 hours');
@@ -143,9 +150,11 @@ async function nodeTruth(job) {
   expect('a wrong code is refused', wrong.status === 400, wrong.json.error);
   const notMe = await api(tech, `/api/c/${id}/decline`, {});
   log(`"This wasn't me" from the technician's browser: ${notMe.status} ${JSON.stringify(notMe.json)}`);
-  expect('"This wasn\'t me" cancels the job', notMe.status === 200);
-  const nm = await waitFor(async () => { const v = (await api(tech, `/api/t/${techToken}`)).json; return v.state === 'done' ? v : null; }, 'declined job done');
-  expect('declined job: 0 paid, 10 returned', nm.result === 'declined' && nm.paid === 0 && nm.returned === 10);
+  const stillOn = (await api(tech, `/api/t/${techToken}`)).json;
+  expect('"This wasn\'t me" from a browser that didn\'t accept is refused and changes nothing', notMe.status === 403 && stillOn.state === 'accepted' && stillOn.slices.every((s) => s.state === 'held'));
+  const fin = await arriveWithCode(tech, cust, id, techToken);
+  const nm = await waitFor(async () => { const v = (await api(tech, `/api/t/${techToken}`)).json; return v.state === 'done' ? v : null; }, 'on-time job done');
+  expect('the customer\'s code then ends it on time: 0 paid, 10 returned', fin.status === 200 && nm.result === 'on_time' && nm.paid === 0 && nm.returned === 10);
 
   // The three money cases, run at once
   console.log('\n-- Three real jobs at once: 3:30 late (every minute), 0:35 late (every 10 s), and on time');

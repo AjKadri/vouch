@@ -12,8 +12,8 @@ const RESULT: Record<string, string> = {
   on_time: 'The technician arrived on time. Nothing was paid.',
   late: 'The technician arrived late. The payments below are yours.',
   no_show: 'The technician did not arrive in time. All 10 CKB were paid to you.',
-  declined: 'This job was cancelled. Nothing was paid.',
-  expired: 'This job could not start. Nothing was paid.',
+  declined: 'This job was cancelled.',
+  expired: 'This job ended before the technician arrived. What was paid and what came back is shown below.',
 };
 
 export function Customer({ id }: { id: string }) {
@@ -38,10 +38,8 @@ export function Customer({ id }: { id: string }) {
         <h1>{j.techName}</h1>
         {active ? (
           <div className="card">
-            <b>Already accepted on another device.</b>
-            <p className="muted">If that wasn't you, say so and this job is cancelled with nothing paid.</p>
-            <button type="button" className="secondary" disabled={busy} onClick={() => void act('decline')}>This wasn't me</button>
-            {err && <div className="error">{err}</div>}
+            <b>This job was already accepted on another device.</b>
+            <p className="muted">If that wasn't you, don't rely on it. Ask for a new link.</p>
           </div>
         ) : <div className="card">This job has finished.</div>}
       </main>

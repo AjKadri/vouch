@@ -66,7 +66,6 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 jobs.recoverOnStart();
-setInterval(() => void jobs.tick(), config.tickMs);
-setInterval(() => void funds.maintain(), 5000);
+jobs.startLoops();
 app.listen(config.port, config.host, () => console.log(`vouch listening on ${config.host}:${config.port}`));
 void fiber; void settings; // keep the import graph explicit for the bundler

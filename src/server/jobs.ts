@@ -3,7 +3,7 @@ import { config } from './config.js';
 import { BOND_CKB, INTERVAL_MS, SLICES, slicesDue, bondPeriodMs, downtimeCharge, type PayEvery } from './clock.js';
 import { db, tx } from './db.js';
 import * as fiber from './fiber.js';
-import { fundsLow } from './funds.js';
+import { fundsLow, maintain } from './funds.js';
 import * as settings from './settings.js';
 
 export class UserError extends Error {
@@ -19,7 +19,7 @@ type Job = {
   closes_at: number | null; pay_count: number | null; channel: string;
   code_secret: string; cust_token_hash: string | null;
   created_at: number; offered_at: number | null; accepted_at: number | null;
-  arrived_at: number | null; ended_at: number | null; downtime_ms: number;
+  arrived_at: number | null; ended_at: number | null; downtime_ms: number; offer_ttl_ms: number | null;
 };
 type Slice = { job_id: string; n: number; hash: string; preimage: string; channel: string; state: string };
 
@@ -58,6 +58,9 @@ function codeValid(secret: string, input: string, t = now()): boolean {
 const failedCodes = new Map<string, number[]>();
 
 // ───────────────────────── create ─────────────────────────
+/** Jobs this process is locking right now. Each call ends by itself, because every node call has a timeout. */
+const lockingNow = new Set<string>();
+
 export type CreateInput = {
   techName?: string; customerName?: string; payEvery?: string;
   window?: { kind?: string; minutes?: number; at?: number };
@@ -116,8 +119,17 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
   });
   if (!channel) throw new UserError(503, 'Vouch is full right now: every channel is holding as many bonds as it safely can. Try again in a few minutes.');
 
+  lockingNow.add(id); // the sweep must not abandon a job this call is still locking
   try {
-    for (const s of slices) await fiber.lockSlice(s.hash, channel);
+    let locked = 0;
+    for (const s of slices) {
+      await fiber.lockSlice(s.hash, channel);
+      locked++;
+      const delay = settings.num('lock_delay_ms');
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      const failAfter = settings.num('lock_fail_after');
+      if (failAfter > 0 && locked >= failAfter) throw new Error(`fault hook: locking failed after ${locked} slices`);
+    }
     const deadline = now() + 30_000;
     for (;;) {
       const st = await Promise.all(slices.map((s) => fiber.invoiceStatus(s.hash)));
@@ -127,11 +139,10 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
     }
   } catch (e) {
     console.error(`job ${id}: locking failed: ${(e as Error).message}`);
-    tx(() => {
-      db.prepare("UPDATE jobs SET state = 'returning', result = 'expired', pay_count = 0, ended_at = ? WHERE id = ?").run(now(), id);
-      db.prepare("UPDATE slices SET state = 'returning', updated_at = ? WHERE job_id = ?").run(now(), id);
-    });
+    abandonLocking(id); // only acts if the job is still `locking`: never undoes a job that has moved on
     throw new UserError(502, "Vouch couldn't lock the bond, so nothing is held. Please try again.");
+  } finally {
+    lockingNow.delete(id);
   }
   tx(() => {
     const r = db.prepare("UPDATE jobs SET state = 'offered', offered_at = ? WHERE id = ? AND state = 'locking'").run(now(), id);
@@ -145,7 +156,7 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
 // ───────────────────────── offers ─────────────────────────
 /** An unaccepted offer returns its bond at this time: after the limit, or when a fixed arrival time comes, if sooner. */
 function offerExpiresAt(job: Job): number {
-  const t = (job.offered_at ?? job.created_at) + settings.num('offer_ttl_ms');
+  const t = (job.offered_at ?? job.created_at) + (job.offer_ttl_ms ?? settings.num('offer_ttl_ms'));
   return job.window_kind === 'fixed' && job.closes_at ? Math.min(t, job.closes_at) : t;
 }
 
@@ -173,16 +184,19 @@ export function accept(id: string): string {
   return secret;
 }
 
-/** The customer declines an offer, or says the acceptance on another device wasn't them. Pays nothing. */
+/**
+ * The customer declines an offer. Pays nothing.
+ * Once a job is accepted nobody can cancel it here: not the technician with the customer's link, and not the
+ * customer either until Slice 5 builds cancelling. The server refuses, whatever the page shows.
+ */
 export function decline(id: string, custSecret: string | undefined): void {
   const job = q.job(id);
   if (!job) throw new UserError(404, 'No such job.');
   if (job.state === 'offered') {
     finalize(id, 'declined', 0);
   } else if (job.state === 'accepted' || job.state === 'late') {
-    // "This wasn't me": only a browser that did NOT accept can cancel an accepted job.
-    if (custMatches(job, custSecret)) throw new UserError(403, 'You accepted this job. It ends when the technician arrives.');
-    finalize(id, 'declined', slicesDue(now() - job.closes_at!, INTERVAL_MS[job.pay_every]));
+    if (custMatches(job, custSecret)) throw new UserError(409, 'Cancelling an accepted job is not available yet.');
+    throw new UserError(403, "This job was already accepted on another device. If that wasn't you, don't rely on it. Ask for a new link.");
   } else throw new UserError(409, 'This job has already finished.');
 }
 
@@ -387,7 +401,8 @@ function sweep() {
     if (t >= offerExpiresAt(job) && finalize(job.id, 'expired', 0)) console.log(`job ${job.id}: nobody accepted it in time, returning the bond`);
   }
   // Locking takes a few seconds. A job still locking after 2 minutes will never finish.
-  for (const j of db.prepare("SELECT id FROM jobs WHERE state = 'locking' AND created_at < ?").all(t - 120_000) as { id: string }[]) abandonLocking(j.id);
+  // Skip any job this process is still locking: abandoning it mid-way would return the bond twice and strand the later slices.
+  for (const j of db.prepare("SELECT id FROM jobs WHERE state = 'locking' AND created_at < ?").all(t - 120_000) as { id: string }[]) if (!lockingNow.has(j.id)) abandonLocking(j.id);
   // A finished job must hold nothing. If it does, it isn't finished.
   const orphans = db.prepare(`SELECT DISTINCT j.id FROM jobs j JOIN slices s ON s.job_id = j.id
     WHERE j.state = 'done' AND s.state NOT IN ('paid','returned')`).all() as { id: string }[];
@@ -404,16 +419,15 @@ function abandonLocking(id: string) {
 }
 
 let ticking = false;
-let lastBeat = 0;
 export async function tick() {
   if (ticking) return;
   ticking = true;
   try {
-    if (now() - lastBeat >= 1000) {
-      settings.setMeta('heartbeat', String(now()));
-      lastBeat = now();
+    try {
+      sweep();
+    } catch (e) {
+      console.error(`sweep: ${(e as Error).message}`); // a failing sweep must not stop payments
     }
-    sweep();
     const jobs = db.prepare("SELECT * FROM jobs WHERE state IN ('accepted','late','returning')").all() as Job[];
     for (const job of jobs) {
       try {
@@ -425,6 +439,28 @@ export async function tick() {
   } finally {
     ticking = false;
   }
+}
+
+/**
+ * The heartbeat says when Vouch was last alive. It has its own timer, because a tick that is waiting on a slow node
+ * must not look like downtime: that would credit the technician for time Vouch was running.
+ */
+export function heartbeat() {
+  try {
+    settings.setMeta('heartbeat', String(now()));
+  } catch (e) {
+    console.error(`heartbeat: ${(e as Error).message}`);
+  }
+}
+
+/** Starts the app's timers. A failure in one pass is logged and the timers carry on; it never ends the process. */
+export function startLoops(): () => void {
+  const timers = [
+    setInterval(() => void tick().catch((e) => console.error(`tick: ${(e as Error).message}`)), config.tickMs),
+    setInterval(heartbeat, 1000),
+    setInterval(() => void maintain().catch((e) => console.error(`funds: ${(e as Error).message}`)), 5000),
+  ];
+  return () => timers.forEach(clearInterval);
 }
 
 /** What the held-slice counts look like right now, for /api/status and the audit. */
@@ -445,17 +481,20 @@ export function recoverOnStart() {
     abandonLocking(j.id);
     console.log(`job ${j.id}: was still locking at start-up, returning it`);
   }
-  const beat = Number(settings.meta('heartbeat'));
-  if (beat && t - beat > 3000) {
-    for (const job of db.prepare("SELECT * FROM jobs WHERE state IN ('accepted','late') AND closes_at IS NOT NULL").all() as Job[]) {
-      const overlap = downtimeCharge(beat, t, job.closes_at!);
-      if (overlap <= 0) continue;
-      const closesAt = job.closes_at! + overlap;
-      db.prepare("UPDATE jobs SET closes_at = ?, downtime_ms = downtime_ms + ?, state = CASE WHEN ? > ? THEN 'accepted' ELSE state END WHERE id = ?")
-        .run(closesAt, overlap, closesAt, t, job.id);
-      console.log(`job ${job.id}: Vouch was down for ${Math.round((t - beat) / 1000)} s; ${Math.round(overlap / 1000)} s of it was after the window closed and is not charged`);
+  // One transaction: crediting the downtime and saving the new heartbeat succeed or fail together. If we died between
+  // them, the next start would read the old heartbeat and credit the same downtime a second time.
+  tx(() => {
+    const beat = Number(settings.meta('heartbeat'));
+    if (beat && t - beat > 3000) {
+      for (const job of db.prepare("SELECT * FROM jobs WHERE state IN ('accepted','late') AND closes_at IS NOT NULL").all() as Job[]) {
+        const overlap = downtimeCharge(beat, t, job.closes_at!);
+        if (overlap <= 0) continue;
+        const closesAt = job.closes_at! + overlap;
+        db.prepare("UPDATE jobs SET closes_at = ?, downtime_ms = downtime_ms + ?, state = CASE WHEN ? > ? THEN 'accepted' ELSE state END WHERE id = ?")
+          .run(closesAt, overlap, closesAt, t, job.id);
+        console.log(`job ${job.id}: Vouch was down for ${Math.round((t - beat) / 1000)} s; ${Math.round(overlap / 1000)} s of it was after the window closed and is not charged`);
+      }
     }
-  }
-  settings.setMeta('heartbeat', String(t));
-  lastBeat = t;
+    settings.setMeta('heartbeat', String(t));
+  });
 }

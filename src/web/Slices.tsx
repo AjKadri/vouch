@@ -5,7 +5,7 @@ export function Slices({ slices }: { slices: SliceV[] }) {
     <>
       <div className="slices">
         {slices.map((s) => (
-          <div key={s.n} className={`slice ${s.state}`} title={s.state}>{s.n}</div>
+          <div key={s.n} className={`slice ${s.state}`} title={s.state === 'paying' ? 'sending: paid once the payment is confirmed' : s.state === 'returning' ? 'returning' : s.state}>{s.n}</div>
         ))}
       </div>
       <div className="legend">Grey: locked. Red: paid to the customer. Green: returned to the technician. Yellow: moving.</div>

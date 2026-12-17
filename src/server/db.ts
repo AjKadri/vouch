@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.js';
 
 mkdirSync(dirname(config.dbPath), { recursive: true });
-export const db = new DatabaseSync(config.dbPath);
+export const db = new DatabaseSync(config.dbPath, { timeout: 5000 });
 db.exec(`
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   offered_at INTEGER,
   accepted_at INTEGER,
   arrived_at INTEGER,
-  ended_at INTEGER
+  ended_at INTEGER,
+  downtime_ms INTEGER NOT NULL DEFAULT 0   -- time Vouch itself was down while the technician was late; never charged
 );
 CREATE TABLE IF NOT EXISTS slices (
   job_id TEXT NOT NULL REFERENCES jobs(id),
@@ -48,6 +49,29 @@ CREATE TABLE IF NOT EXISTS ledger (
   reason TEXT NOT NULL,
   at INTEGER NOT NULL
 );
+
+-- Small facts the app keeps about itself (heartbeat, alert state).
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Operator overrides, read live: refill_below, refill_amount, alert_below, alert_url, offer_ttl_ms, crash_point.
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- Refills move test CKB from cust back to tech. Kept apart from jobs: they never touch a user's balance or a receipt.
+CREATE TABLE IF NOT EXISTS refills (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  amount INTEGER NOT NULL,        -- whole test CKB
+  hash TEXT NOT NULL UNIQUE,
+  preimage TEXT NOT NULL,
+  state TEXT NOT NULL,            -- planned, sent, done, failed
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  message TEXT NOT NULL,
+  delivered INTEGER NOT NULL DEFAULT 0
+);
 `);
 
 export function tx<T>(fn: () => T): T {
@@ -61,3 +85,7 @@ export function tx<T>(fn: () => T): T {
     throw e;
   }
 }
+
+// Databases created by Slice 2 lack the downtime column.
+if (!(db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).some((c) => c.name === 'downtime_ms'))
+  db.exec('ALTER TABLE jobs ADD COLUMN downtime_ms INTEGER NOT NULL DEFAULT 0');

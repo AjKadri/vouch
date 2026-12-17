@@ -1,8 +1,10 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { config } from './config.js';
-import { BOND_CKB, INTERVAL_MS, SLICES, slicesDue, bondPeriodMs, type PayEvery } from './clock.js';
+import { BOND_CKB, INTERVAL_MS, SLICES, slicesDue, bondPeriodMs, downtimeCharge, type PayEvery } from './clock.js';
 import { db, tx } from './db.js';
 import * as fiber from './fiber.js';
+import { fundsLow } from './funds.js';
+import * as settings from './settings.js';
 
 export class UserError extends Error {
   constructor(public status: number, message: string) {
@@ -17,7 +19,7 @@ type Job = {
   closes_at: number | null; pay_count: number | null; channel: string;
   code_secret: string; cust_token_hash: string | null;
   created_at: number; offered_at: number | null; accepted_at: number | null;
-  arrived_at: number | null; ended_at: number | null;
+  arrived_at: number | null; ended_at: number | null; downtime_ms: number;
 };
 type Slice = { job_id: string; n: number; hash: string; preimage: string; channel: string; state: string };
 
@@ -66,7 +68,8 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
   if (payEvery !== 'minute' && payEvery !== '10s') throw new UserError(400, 'Choose whether it pays every minute or every 10 seconds.');
   const customerName = clean(input.customerName, 60);
   if (!customerName) throw new UserError(400, "Enter the customer's name.");
-  const techName = clean(input.techName, 60) || 'Your technician';
+  const techName = clean(input.techName, 60);
+  if (!techName) throw new UserError(400, 'Enter the technician\'s name.');
   const t0 = now();
 
   const w = input.window ?? {};
@@ -82,8 +85,15 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
       throw new UserError(400, `That time is too far away. A job has to be able to finish within 12 hours of locking the bond, and it takes ${SLICES} intervals after the window closes to pay it out.`);
   } else throw new UserError(400, 'Choose an arrival window.');
 
+  if (fundsLow()) throw new UserError(503, 'Vouch is full right now: its payment balance is being topped up and new jobs are paused. Try again in a few minutes.');
   // Reserve a channel and the slice rows in one synchronous step, so two jobs can't take the same room.
-  const channels = await fiber.listChannels();
+  let channels: fiber.ChannelInfo[];
+  try {
+    channels = await fiber.listChannels();
+  } catch (e) {
+    if (e instanceof fiber.NodeDown) throw new UserError(503, "Vouch's payment node is restarting. Try again in a minute.");
+    throw e;
+  }
   const id = rid(9), techToken = rid(24), codeSecret = rid(20);
   const slices: { n: number; hash: string; preimage: string }[] = [];
   for (let n = 1; n <= SLICES; n++) slices.push({ n, ...fiber.makeSecret() });
@@ -92,7 +102,7 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
     for (const r of db.prepare("SELECT channel, COUNT(*) c FROM slices WHERE state IN ('locking','held','paying','returning') GROUP BY channel").all() as any[])
       used.set(r.channel, r.c);
     const ok = channels
-      .filter((c) => c.ready && c.techLocal >= BOND_CKB + 2 && (used.get(c.outpoint) ?? 0) + SLICES <= config.maxHeldPerChannel)
+      .filter((c) => c.ready && c.techSpendable >= BOND_CKB + 2 && (used.get(c.outpoint) ?? 0) + SLICES <= config.maxHeldPerChannel)
       .sort((a, b) => (used.get(a.outpoint) ?? 0) - (used.get(b.outpoint) ?? 0));
     if (!ok.length) return null;
     const ch = ok[0].outpoint;
@@ -124,11 +134,19 @@ export async function createJob(input: CreateInput): Promise<{ id: string; techT
     throw new UserError(502, "Vouch couldn't lock the bond, so nothing is held. Please try again.");
   }
   tx(() => {
+    const r = db.prepare("UPDATE jobs SET state = 'offered', offered_at = ? WHERE id = ? AND state = 'locking'").run(now(), id);
+    if (Number(r.changes) !== 1) throw new UserError(502, "Vouch couldn't lock the bond in time, so nothing is held. Please try again.");
     db.prepare("UPDATE slices SET state = 'held', updated_at = ? WHERE job_id = ?").run(now(), id);
-    db.prepare("UPDATE jobs SET state = 'offered', offered_at = ? WHERE id = ?").run(now(), id);
   });
   console.log(`job ${id}: ${SLICES} slices locked (${payEvery}, ${w.kind})`);
   return { id, techToken };
+}
+
+// ───────────────────────── offers ─────────────────────────
+/** An unaccepted offer returns its bond at this time: after the limit, or when a fixed arrival time comes, if sooner. */
+function offerExpiresAt(job: Job): number {
+  const t = (job.offered_at ?? job.created_at) + settings.num('offer_ttl_ms');
+  return job.window_kind === 'fixed' && job.closes_at ? Math.min(t, job.closes_at) : t;
 }
 
 // ───────────────────────── customer ─────────────────────────
@@ -147,6 +165,7 @@ export function accept(id: string): string {
     if (job.state !== 'offered') throw new UserError(409, job.state === 'accepted' || job.state === 'late' ? 'Already accepted.' : 'This offer is no longer open.');
     const t = now();
     if (job.window_kind === 'fixed' && t >= job.closes_at!) throw new UserError(410, 'The arrival time has already passed.');
+    if (t >= offerExpiresAt(job)) throw new UserError(410, 'This offer has expired.');
     const closesAt = job.window_kind === 'relative' ? t + job.window_minutes! * 60_000 : job.closes_at!;
     db.prepare("UPDATE jobs SET state = 'accepted', accepted_at = ?, closes_at = ?, cust_token_hash = ? WHERE id = ?")
       .run(t, closesAt, createHash('sha256').update(secret).digest('hex'), id);
@@ -163,13 +182,16 @@ export function decline(id: string, custSecret: string | undefined): void {
   } else if (job.state === 'accepted' || job.state === 'late') {
     // "This wasn't me": only a browser that did NOT accept can cancel an accepted job.
     if (custMatches(job, custSecret)) throw new UserError(403, 'You accepted this job. It ends when the technician arrives.');
-    finalize(id, 'declined', 0);
+    finalize(id, 'declined', slicesDue(now() - job.closes_at!, INTERVAL_MS[job.pay_every]));
   } else throw new UserError(409, 'This job has already finished.');
 }
 
 // ───────────────────────── arrival ─────────────────────────
+/** Ends a job. Slices already paid or being paid stay paid: the count never goes below them. One caller wins; the rest get false. */
 function finalize(id: string, result: string, payCount: number, arrivedAt: number | null = null): boolean {
   return tx(() => {
+    const committed = (db.prepare("SELECT COUNT(*) c FROM slices WHERE job_id = ? AND state IN ('paying','paid')").get(id) as { c: number }).c;
+    payCount = Math.min(SLICES, Math.max(payCount, committed));
     const r = db.prepare(
       "UPDATE jobs SET state = 'returning', result = ?, pay_count = ?, arrived_at = ?, ended_at = ? WHERE id = ? AND state IN ('offered','accepted','late')",
     ).run(result, payCount, arrivedAt, now(), id);
@@ -186,6 +208,7 @@ export function arrive(techToken: string, code: string): { result: string } {
   if (recent.length >= 8) throw new UserError(429, 'Too many wrong codes. Wait a minute and try again.');
   if (!codeValid(job.code_secret, clean(code, 12), t)) {
     failedCodes.set(job.id, [...recent, t]);
+    for (const [k, v] of failedCodes) if (!v.some((x) => t - x < 60_000)) failedCodes.delete(k);
     throw new UserError(400, "That code doesn't match. Ask the customer to read the one on their screen.");
   }
   const due = slicesDue(t - job.closes_at!, INTERVAL_MS[job.pay_every]);
@@ -208,7 +231,8 @@ function summary(job: Job, slices: ReturnType<typeof sliceView>) {
     payEvery: job.pay_every, payEveryLabel: job.pay_every === 'minute' ? 'every minute' : 'every 10 seconds',
     windowKind: job.window_kind, windowMinutes: job.window_minutes,
     closesAt: job.closes_at, acceptedAt: job.accepted_at, arrivedAt: job.arrived_at, serverNow: t,
-    bond: BOND_CKB, due: slicesDue(lateMs, every),
+    bond: BOND_CKB, due: slicesDue(lateMs, every), downtimeMs: job.downtime_ms, payCount: job.pay_count,
+    offerExpiresAt: job.state === 'offered' ? offerExpiresAt(job) : null,
     paid: slices.filter((s) => s.state === 'paid').length,
     returned: slices.filter((s) => s.state === 'returned').length,
     slices,
@@ -242,64 +266,103 @@ export function paymentRecord(id: string) {
 }
 
 // ───────────────────────── the clock and the money ─────────────────────────
-const settleCalled = new Set<string>();
-const cancelCalled = new Set<string>();
+// Rules for every slice, whatever the app thinks it intended:
+//  - The cust node's invoice is the truth. `Paid` means paid, so a slice is marked paid only then, and always then.
+//  - A slice is marked returned only when the invoice is cancelled and tech's payment has failed. If a node can't be
+//    reached, nothing is decided; the next tick asks again.
+//  - Every state change is a guarded update inside one transaction, so two callers can never pay or return a slice twice.
+const lastTry = new Map<string, number>();
+/** Re-sends are allowed every 5 s while the invoice stays unchanged, because a node may have been down when we asked. */
+function due(kind: string, hash: string, everyMs = 5000): boolean {
+  const k = `${kind}:${hash}`;
+  const t = now();
+  if (t - (lastTry.get(k) ?? 0) < everyMs) return false;
+  lastTry.set(k, t);
+  return true;
+}
+
+function markPaid(jobId: string, n: number) {
+  tx(() => {
+    const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(jobId, n) as { state: string };
+    if (cur.state === 'paid') return;
+    setSlice(jobId, n, 'paid');
+    ledger(jobId, 'customer', 1, `slice ${n} paid`);
+  });
+}
+function markReturned(jobId: string, n: number) {
+  tx(() => {
+    const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(jobId, n) as { state: string };
+    if (cur.state === 'returned' || cur.state === 'paid') return;
+    setSlice(jobId, n, 'returned');
+    ledger(jobId, 'tech', 1, `slice ${n} returned`);
+  });
+}
+
+/**
+ * Is slice n owed right now? Asked again from the database, in the same synchronous step that starts the payment,
+ * because the job may have ended since this tick began: an arrival a moment before a slice fell due must win.
+ */
+function owed(jobId: string, n: number): boolean {
+  const job = q.job(jobId);
+  if (!job) return false;
+  if (job.state === 'accepted' || job.state === 'late') return n <= slicesDue(now() - job.closes_at!, INTERVAL_MS[job.pay_every]);
+  if (job.state === 'returning' || job.state === 'done') return n <= (job.pay_count ?? 0);
+  return false;
+}
 
 async function paySlice(job: Job, s: Slice) {
-  if (s.state === 'held') setSlice(job.id, s.n, 'paying');
   const st = await fiber.invoiceStatus(s.hash);
-  if (st === 'Paid') {
-    tx(() => {
-      const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(job.id, s.n) as any;
-      if (cur.state === 'paid') return;
-      setSlice(job.id, s.n, 'paid');
-      ledger(job.id, 'customer', 1, `slice ${s.n} paid`);
-    });
-  } else if (st === 'Received' && !settleCalled.has(s.hash)) {
-    settleCalled.add(s.hash);
+  if (st === 'Paid') return markPaid(job.id, s.n);
+  if (!owed(job.id, s.n)) return;
+  if (s.state === 'held' || s.state === 'locking') setSlice(job.id, s.n, 'paying');
+  if (st === 'Received' && due('settle', s.hash)) {
     try {
       await fiber.settle(s.hash, s.preimage);
     } catch (e) {
-      settleCalled.delete(s.hash);
       console.error(`job ${job.id} slice ${s.n}: settle failed: ${(e as Error).message}`);
     }
+  } else if (st !== 'Received') {
+    console.error(`job ${job.id} slice ${s.n}: due to pay but invoice is ${st}`);
   }
 }
 
 async function returnSlice(job: Job, s: Slice) {
-  if (s.state === 'held' || s.state === 'locking') setSlice(job.id, s.n, 'returning');
   const inv = await fiber.invoiceStatus(s.hash);
-  const pay = await fiber.paymentStatus(s.hash);
-  if (pay === 'Failed' || inv === 'Unknown') {
-    tx(() => {
-      const cur = db.prepare('SELECT state FROM slices WHERE job_id = ? AND n = ?').get(job.id, s.n) as any;
-      if (cur.state === 'returned') return;
-      setSlice(job.id, s.n, 'returned');
-      ledger(job.id, 'tech', 1, `slice ${s.n} returned`);
-    });
-  } else if ((inv === 'Received' || inv === 'Open') && !cancelCalled.has(s.hash)) {
-    cancelCalled.add(s.hash);
-    try {
-      await fiber.cancel(s.hash);
-    } catch (e) {
-      cancelCalled.delete(s.hash);
-      console.error(`job ${job.id} slice ${s.n}: cancel failed: ${(e as Error).message}`);
+  if (inv === 'Paid') return markPaid(job.id, s.n); // it was settled after all: the node wins
+  if (s.state === 'held' || s.state === 'locking') setSlice(job.id, s.n, 'returning');
+  if (inv === 'Received' || inv === 'Open') {
+    if (due('cancel', s.hash)) {
+      try {
+        await fiber.cancel(s.hash);
+      } catch (e) {
+        console.error(`job ${job.id} slice ${s.n}: cancel failed: ${(e as Error).message}`);
+      }
     }
+    return;
   }
+  // Cancelled, expired or never created. Returned only once tech's payment is definitely over.
+  const pay = await fiber.paymentStatus(s.hash);
+  if (pay === 'Failed' || pay === 'NotFound') markReturned(job.id, s.n);
 }
 
 async function processJob(job: Job) {
   const t = now();
   const every = INTERVAL_MS[job.pay_every];
   if (job.state === 'accepted' || job.state === 'late') {
-    const due = slicesDue(t - job.closes_at!, every);
-    if (job.state === 'accepted' && t > job.closes_at!) db.prepare("UPDATE jobs SET state = 'late' WHERE id = ? AND state = 'accepted'").run(job.id);
-    if (due >= SLICES) {
-      finalize(job.id, 'no_show', SLICES);
+    const dueNow = slicesDue(t - job.closes_at!, every);
+    if (t >= job.created_at + config.maxJobMs) {
+      // 12 hours after locking: pay what was due, return everything else.
+      if (finalize(job.id, 'expired', dueNow)) console.log(`job ${job.id}: 12-hour limit reached, returning what is unpaid`);
       job = q.job(job.id)!;
     } else {
-      for (const s of q.slices(job.id)) if (s.n <= due && (s.state === 'held' || s.state === 'paying')) await paySlice(job, s);
-      return;
+      if (job.state === 'accepted' && t > job.closes_at!) db.prepare("UPDATE jobs SET state = 'late' WHERE id = ? AND state = 'accepted'").run(job.id);
+      if (dueNow >= SLICES) {
+        finalize(job.id, 'no_show', SLICES);
+        job = q.job(job.id)!;
+      } else {
+        for (const s of q.slices(job.id)) if (s.n <= dueNow && (s.state === 'held' || s.state === 'paying')) await paySlice(job, s);
+        return;
+      }
     }
   }
   if (job.state === 'returning') {
@@ -310,18 +373,47 @@ async function processJob(job: Job) {
     }
     const left = q.slices(job.id).filter((s) => s.state !== 'paid' && s.state !== 'returned');
     if (!left.length) {
+      const paid = q.slices(job.id).filter((s) => s.state === 'paid').length;
       db.prepare("UPDATE jobs SET state = 'done' WHERE id = ? AND state = 'returning'").run(job.id);
-      console.log(`job ${job.id}: done (${job.result}), ${job.pay_count} paid, ${SLICES - job.pay_count!} returned`);
-      settleCalled.clear(); cancelCalled.clear();
+      console.log(`job ${job.id}: done (${job.result}), ${paid} paid, ${SLICES - paid} returned`);
     }
   }
 }
 
+/** Offers nobody accepted, jobs stuck locking, and jobs marked done with money still held all end up here. */
+function sweep() {
+  const t = now();
+  for (const job of db.prepare("SELECT * FROM jobs WHERE state = 'offered'").all() as Job[]) {
+    if (t >= offerExpiresAt(job) && finalize(job.id, 'expired', 0)) console.log(`job ${job.id}: nobody accepted it in time, returning the bond`);
+  }
+  // Locking takes a few seconds. A job still locking after 2 minutes will never finish.
+  for (const j of db.prepare("SELECT id FROM jobs WHERE state = 'locking' AND created_at < ?").all(t - 120_000) as { id: string }[]) abandonLocking(j.id);
+  // A finished job must hold nothing. If it does, it isn't finished.
+  const orphans = db.prepare(`SELECT DISTINCT j.id FROM jobs j JOIN slices s ON s.job_id = j.id
+    WHERE j.state = 'done' AND s.state NOT IN ('paid','returned')`).all() as { id: string }[];
+  for (const j of orphans) {
+    db.prepare("UPDATE jobs SET state = 'returning' WHERE id = ? AND state = 'done'").run(j.id);
+    console.error(`job ${j.id}: marked done with slices still held; returning them`);
+  }
+}
+function abandonLocking(id: string) {
+  tx(() => {
+    const r = db.prepare("UPDATE jobs SET state = 'returning', result = 'expired', pay_count = 0, ended_at = ? WHERE id = ? AND state = 'locking'").run(now(), id);
+    if (Number(r.changes) === 1) db.prepare("UPDATE slices SET state = 'returning', updated_at = ? WHERE job_id = ? AND state IN ('locking','held')").run(now(), id);
+  });
+}
+
 let ticking = false;
+let lastBeat = 0;
 export async function tick() {
   if (ticking) return;
   ticking = true;
   try {
+    if (now() - lastBeat >= 1000) {
+      settings.setMeta('heartbeat', String(now()));
+      lastBeat = now();
+    }
+    sweep();
     const jobs = db.prepare("SELECT * FROM jobs WHERE state IN ('accepted','late','returning')").all() as Job[];
     for (const job of jobs) {
       try {
@@ -335,14 +427,35 @@ export async function tick() {
   }
 }
 
-/** On start-up, anything still `locking` never finished locking: send it all back. */
+/** What the held-slice counts look like right now, for /api/status and the audit. */
+export function heldSummary() {
+  const rows = db.prepare("SELECT channel, COUNT(*) c FROM slices WHERE state IN ('locking','held','paying','returning') GROUP BY channel").all() as { channel: string; c: number }[];
+  return { total: rows.reduce((a, r) => a + r.c, 0), perChannel: Object.fromEntries(rows.map((r) => [r.channel, r.c])) };
+}
+
+/**
+ * On start-up.
+ * 1. Anything still `locking` never finished locking: send it all back.
+ * 2. Time Vouch itself was down is not the technician's fault. The last heartbeat says when we stopped; for every job
+ *    that was late during that gap, the clock moves forward by the late part of the gap, so none of it is charged.
+ */
 export function recoverOnStart() {
-  const stuck = db.prepare("SELECT id FROM jobs WHERE state = 'locking'").all() as { id: string }[];
-  for (const j of stuck) {
-    tx(() => {
-      db.prepare("UPDATE jobs SET state = 'returning', result = 'expired', pay_count = 0, ended_at = ? WHERE id = ?").run(now(), j.id);
-      db.prepare("UPDATE slices SET state = 'returning', updated_at = ? WHERE job_id = ?").run(now(), j.id);
-    });
+  const t = now();
+  for (const j of db.prepare("SELECT id FROM jobs WHERE state = 'locking'").all() as { id: string }[]) {
+    abandonLocking(j.id);
     console.log(`job ${j.id}: was still locking at start-up, returning it`);
   }
+  const beat = Number(settings.meta('heartbeat'));
+  if (beat && t - beat > 3000) {
+    for (const job of db.prepare("SELECT * FROM jobs WHERE state IN ('accepted','late') AND closes_at IS NOT NULL").all() as Job[]) {
+      const overlap = downtimeCharge(beat, t, job.closes_at!);
+      if (overlap <= 0) continue;
+      const closesAt = job.closes_at! + overlap;
+      db.prepare("UPDATE jobs SET closes_at = ?, downtime_ms = downtime_ms + ?, state = CASE WHEN ? > ? THEN 'accepted' ELSE state END WHERE id = ?")
+        .run(closesAt, overlap, closesAt, t, job.id);
+      console.log(`job ${job.id}: Vouch was down for ${Math.round((t - beat) / 1000)} s; ${Math.round(overlap / 1000)} s of it was after the window closed and is not charged`);
+    }
+  }
+  settings.setMeta('heartbeat', String(t));
+  lastBeat = t;
 }

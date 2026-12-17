@@ -41,7 +41,7 @@ export function Create() {
       <TestNotice />
       <form className="card" onSubmit={submit}>
         <label htmlFor="tn">Your name</label>
-        <input id="tn" type="text" value={techName} onChange={(e) => setTechName(e.target.value)} placeholder="Chidi" maxLength={60} />
+        <input id="tn" type="text" value={techName} onChange={(e) => setTechName(e.target.value)} placeholder="Chidi" maxLength={60} required />
         <label htmlFor="cn">Customer's name</label>
         <input id="cn" type="text" value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Mrs Okoye" maxLength={60} required />
 

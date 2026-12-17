@@ -22,3 +22,12 @@ export function slicesDue(elapsedMs: number, everyMs: number): number {
 export function bondPeriodMs(everyMs: number): number {
   return SLICES * everyMs;
 }
+
+/**
+ * How much of Vouch's own downtime fell after the window closed, and so would have been charged to the technician.
+ * Vouch was down from `lastBeat` to `restartAt`. Downtime before the window closed costs the technician nothing.
+ * The window's close moves later by exactly this amount.
+ */
+export function downtimeCharge(lastBeat: number, restartAt: number, closesAt: number): number {
+  return Math.max(0, restartAt - Math.max(lastBeat, closesAt));
+}

@@ -5,6 +5,8 @@ import { config } from './config.js';
 import * as jobs from './jobs.js';
 import { UserError } from './jobs.js';
 import * as fiber from './fiber.js';
+import * as funds from './funds.js';
+import * as settings from './settings.js';
 
 const app = express();
 app.set('trust proxy', 'loopback');
@@ -28,6 +30,12 @@ const wrap = (fn: (req: Request, res: Response) => Promise<unknown> | unknown) =
   Promise.resolve(fn(req, res)).catch(next);
 
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
+
+// Public, no secrets: how full Vouch is.
+app.get('/api/status', wrap(async (_req, res) => {
+  const held = jobs.heldSummary();
+  res.json({ ok: true, heldSlices: held.total, perChannel: held.perChannel, capacityPerChannel: config.maxHeldPerChannel, paused: funds.fundsLow() });
+}));
 
 app.post('/api/jobs', wrap(async (req, res) => res.status(201).json(await jobs.createJob(req.body ?? {}))));
 app.get('/api/t/:token', wrap((req, res) => res.json(jobs.techView(P(req,'token')))));
@@ -59,5 +67,6 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 jobs.recoverOnStart();
 setInterval(() => void jobs.tick(), config.tickMs);
+setInterval(() => void funds.maintain(), 5000);
 app.listen(config.port, config.host, () => console.log(`vouch listening on ${config.host}:${config.port}`));
-void fiber; // keep the import graph explicit for the bundler
+void fiber; void settings; // keep the import graph explicit for the bundler

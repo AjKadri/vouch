@@ -1,0 +1,80 @@
+// Shared helpers for the checks that drive the hosted app and the two Fiber nodes through an SSH tunnel.
+import { spawn, spawnSync } from 'node:child_process';
+
+export const HOST = process.env.VOUCH_HOST ?? 'myvps';
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function startTunnel(ports, extra = []) {
+  const args = ['-N', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=15'];
+  args.push('-L', `${ports.app}:127.0.0.1:18400`, '-L', `${ports.tech}:127.0.0.1:18227`, '-L', `${ports.cust}:127.0.0.1:18327`, ...extra, HOST);
+  const t = spawn('ssh', args, { stdio: 'inherit' });
+  process.on('exit', () => t.kill());
+  return t;
+}
+
+/** Run a shell command on the server (as root over SSH). Returns stdout. */
+export function ssh(cmd, input) {
+  const r = spawnSync('ssh', [HOST, cmd], { input, encoding: 'utf8', maxBuffer: 16 << 20 });
+  if (r.status !== 0) throw new Error(`ssh failed (${r.status}): ${cmd}\n${r.stderr}`);
+  return r.stdout;
+}
+
+/** Run SQL against the app's database as the vouch user, so the database files keep their owner. */
+export function db(sql, params = []) {
+  const script = `
+const { DatabaseSync } = require('node:sqlite');
+const d = new DatabaseSync('/opt/vouch/app/data/vouch.db', { timeout: 5000 });
+const st = d.prepare(${JSON.stringify(sql)});
+const p = ${JSON.stringify(params)};
+const out = /^\\s*select/i.test(${JSON.stringify(sql)}) ? st.all(...p) : (st.run(...p), []);
+console.log(JSON.stringify(out));`;
+  const out = ssh('runuser -u vouch -- node --disable-warning=ExperimentalWarning -', script);
+  return JSON.parse(out.trim().split('\n').pop());
+}
+export const setSetting = (k, v) => db('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [k, String(v)]);
+export const unsetSetting = (k) => db('DELETE FROM settings WHERE key = ?', [k]);
+
+export function rpcOn(port) {
+  return async (method, params = {}) => {
+    const r = await fetch(`http://127.0.0.1:${port}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 1, jsonrpc: '2.0', method, params: [params] }) });
+    const b = await r.json();
+    if (b.error) throw new Error(`${method}: ${JSON.stringify(b.error)}`);
+    return b.result;
+  };
+}
+
+const live = (t) => !Object.values(t.status).includes('RemoveAckConfirmed');
+/** What a node says about its channels, in whole CKB, and which payment hashes it still holds. */
+export async function readNode(rpc) {
+  const cs = (await rpc('list_channels')).channels.sort((a, b) => a.channel_outpoint.localeCompare(b.channel_outpoint));
+  const w = (h) => Number(BigInt(h) / 100_000_000n);
+  return {
+    ready: cs.length > 0 && cs.every((c) => c.state?.state_name === 'ChannelReady'),
+    channels: cs.map((c) => ({ id: c.channel_outpoint, local: w(c.local_balance), offered: w(c.offered_tlc_balance), received: w(c.received_tlc_balance) })),
+    hashes: new Set(cs.flatMap((c) => c.pending_tlcs.filter(live).map((t) => t.payment_hash))),
+    tlcs: cs.reduce((a, c) => a + c.pending_tlcs.filter(live).length, 0),
+  };
+}
+
+// A tiny browser with its own cookie jar.
+export class Browser {
+  constructor(base) { this.base = base; this.jar = {}; }
+  async call(path, body) {
+    const res = await fetch(`${this.base}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json', connection: 'close', cookie: Object.entries(this.jar).map(([k, v]) => `${k}=${v}`).join('; ') },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    for (const c of res.headers.getSetCookie()) { const [kv] = c.split(';'); const i = kv.indexOf('='); this.jar[kv.slice(0, i)] = kv.slice(i + 1); }
+    const text = await res.text();
+    let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
+    return { status: res.status, json, text };
+  }
+}
+
+/** After an aborted run: end every unfinished test job the safe way (nothing is paid that wasn't due). */
+export function cleanupStuck() {
+  for (const k of ['offer_ttl_ms', 'refill_below', 'refill_amount', 'alert_below', 'alert_url', 'crash_point']) unsetSetting(k);
+  db("UPDATE jobs SET created_at = created_at - 46800000 WHERE state IN ('accepted','late')");
+  db("UPDATE jobs SET offered_at = offered_at - 86400000 WHERE state = 'offered'");
+}

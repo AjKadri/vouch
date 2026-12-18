@@ -16,7 +16,7 @@ Built on [Fiber Network](https://github.com/nervosnetwork/fiber), CKB's payment 
 
 Also:
 
-- **"I'm here"**, once per job, if the customer won't show the code. Payments pause and the customer answers yes or not here. No answer in time ends the job and returns what was not yet due.
+- **"I'm here"**, once per job, if the customer won't show the code. Payments pause and the customer answers yes or not here, with at least 10 minutes after the window closes to do it. Entering the code while paused counts as yes, from the time of the tap. No answer in time ends the job and returns what was not yet due.
 - **Running late:** once per job, before the window closes, the tradesperson can ask for up to 60 more minutes. The customer accepts or refuses. No lock is touched.
 - **Cancel:** the customer who accepted can cancel until arrival is confirmed. What was already due stays paid.
 

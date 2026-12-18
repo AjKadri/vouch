@@ -67,12 +67,12 @@ app.post('/api/t/:token/arrive', wrap((req, res) => res.json(jobs.arrive(P(req,'
 app.get('/api/c/:id', wrap((req, res) => res.json(jobs.customerView(P(req,'id'), cookieOf(req, P(req,'id'))))));
 app.post('/api/c/:id/accept', wrap((req, res) => {
   const secret = jobs.accept(P(req,'id'));
-  res.cookie(cookieName(P(req,'id')), secret, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 7 * 86400_000, path: '/' });
+  res.cookie(cookieName(P(req,'id')), secret, { httpOnly: true, sameSite: 'strict', secure: req.secure, maxAge: 7 * 86400_000, path: '/' });
   res.json(jobs.customerView(P(req,'id'), secret));
 }));
 app.post('/api/c/:id/claim', wrap((req, res) => {
   const secret = jobs.claim(P(req,'id'), String(req.body?.secret ?? ''));
-  res.cookie(cookieName(P(req,'id')), secret, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 7 * 86400_000, path: '/' });
+  res.cookie(cookieName(P(req,'id')), secret, { httpOnly: true, sameSite: 'strict', secure: req.secure, maxAge: 7 * 86400_000, path: '/' });
   res.json(jobs.customerView(P(req,'id'), secret));
 }));
 // Everything below needs the customer's own secret, which only the browser that accepted holds. The server checks it every time.

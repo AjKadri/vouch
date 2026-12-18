@@ -103,12 +103,12 @@ describe('"I\'m here"', () => {
     expect(outcome(f, a.id)).toMatchObject({ paid: 9, returned: 1 });
   });
 
-  it('the customer has at least 5 minutes after a tap, even when the bond period is nearly over', async () => {
+  it('every 10 seconds, a tap near the end of the bond period still leaves until 10 minutes after the window closes', async () => {
     const f = await fresh();
     const a = await acceptedJob(f, sec10); // bond period ends 100 s after the window closes
     at(a, 95 * S);
     f.jobs.here(a.techToken);
-    expect(f.job(a.id).answer_by).toBe(a.closes + 95 * S + 5 * M);
+    expect(f.job(a.id).answer_by).toBe(a.closes + 10 * M);
   });
 
   it('showing the code while paused counts like a "yes": from the tap', async () => {

@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { config } from './config.js';
-import { BOND_CKB, INTERVAL_MS, SLICES, slicesDue, bondPeriodMs, downtimeCharge, type PayEvery } from './clock.js';
+import { BOND_CKB, INTERVAL_MS, SLICES, slicesDue, bondPeriodMs, afterCloseMs, downtimeCharge, type PayEvery } from './clock.js';
 import { db, tx } from './db.js';
 import * as fiber from './fiber.js';
 import { fundsLow, maintain } from './funds.js';
@@ -58,7 +58,8 @@ function currentCode(secret: string, t = now()) {
 }
 function codeValid(secret: string, input: string, t = now()): boolean {
   const step = Math.floor(t / CODE_STEP_MS);
-  const want = [step - 1, step, step + 1].map((s) => codeAt(secret, s));
+  // This 30-second step and the one before, for a code read out just as it changed. Never one that hasn't been shown yet.
+  const want = [step - 1, step].map((s) => codeAt(secret, s));
   return want.some((w) => w.length === input.length && timingSafeEqual(Buffer.from(w), Buffer.from(input)));
 }
 /** Slice 2's rule: 8 wrong codes in a minute lock that job for the rest of the minute. Held in memory, per job. */
@@ -86,7 +87,7 @@ export async function createJob(input: CreateInput, origin?: Origin): Promise<{ 
   const customerName = clean(input.customerName, 60);
   if (!customerName) throw new UserError(400, "Enter the customer's name.");
   const techName = clean(input.techName, 60);
-  if (!techName) throw new UserError(400, 'Enter the technician\'s name.');
+  if (!techName) throw new UserError(400, 'Enter the tradesperson\'s name.');
   const t0 = now();
 
   const w = input.window ?? {};
@@ -98,8 +99,8 @@ export async function createJob(input: CreateInput, origin?: Origin): Promise<{ 
   } else if (w.kind === 'fixed') {
     closesAt = Number(w.at);
     if (!Number.isFinite(closesAt) || closesAt <= t0 + 60_000) throw new UserError(400, 'Choose a time at least a minute from now.');
-    if (closesAt + bondPeriodMs(INTERVAL_MS[payEvery]) > t0 + config.maxJobMs)
-      throw new UserError(400, `That time is too far away. A job has to be able to finish within 12 hours of locking the bond, and it takes ${SLICES} intervals after the window closes to pay it out.`);
+    if (closesAt + afterCloseMs(INTERVAL_MS[payEvery]) > t0 + config.maxJobMs)
+      throw new UserError(400, `That time is too far away. A job has to be able to finish within 12 hours of locking the bond, and up to ${inWords(afterCloseMs(INTERVAL_MS[payEvery]))} after the window closes are needed to pay it out and to answer an "I'm here".`);
   } else throw new UserError(400, 'Choose an arrival window.');
 
   if (fundsLow()) throw new UserError(503, 'Vouch is full right now: its payment balance is being topped up and new jobs are paused. Try again in a few minutes.');
@@ -255,11 +256,13 @@ function closeOffer(id: string, by: 'tech' | 'customer'): boolean {
 
 /**
  * The customer's private link, or the copy their browser saved, hands the secret back to claim the job on a new phone or
- * a browser that lost its cookie. Only the real secret works; the server never says what the right one is.
+ * a browser that lost its cookie. Only the real secret works, and only while the job is active; the server never says what
+ * the right one is.
  */
 export function claim(id: string, secret: string | undefined): string {
   const job = q.job(id);
-  if (!job || !custMatches(job, secret)) throw new UserError(403, "That private link isn't right for this job. Ask the technician for a new link.");
+  if (!job || !custMatches(job, secret)) throw new UserError(403, "That private link isn't right for this job. Ask the tradesperson for a new link.");
+  if (!LIVE.includes(job.state)) throw new UserError(410, 'This job has ended, so its private link no longer works.');
   return secret!;
 }
 
@@ -344,7 +347,8 @@ function needCustomer(job: Job | undefined, secret: string | undefined): Job {
 
 /**
  * The technician taps "I'm here" because the customer won't confirm. Once per job. Payments stop at what was due at this
- * moment; the customer has until the end of the bond period, or `answer_ms` after the tap if later, to say yes or "not here".
+ * moment. The customer has until `answer_ms` after the tap, and never less than `answer_after_close_ms` (or the bond period,
+ * if longer) after the window closes, to say yes or "not here". No deadline runs past the job's 12-hour limit.
  */
 export function here(techToken: string): { answerBy: number } {
   return tx(() => {
@@ -357,7 +361,10 @@ export function here(techToken: string): { answerBy: number } {
     const t = now(), every = INTERVAL_MS[job.pay_every];
     const due = slicesDue(t - job.closes_at!, every);
     if (due >= SLICES) throw new UserError(409, 'Every slice is already due, so this job is ending as a no-show.');
-    const answerBy = Math.max(job.closes_at! + bondPeriodMs(every), t + settings.num('answer_ms'));
+    const answerBy = Math.min(
+      Math.max(job.closes_at! + Math.max(bondPeriodMs(every), settings.num('answer_after_close_ms')), t + settings.num('answer_ms')),
+      job.created_at + config.maxJobMs,
+    );
     const r = db.prepare(
       `UPDATE jobs SET state = 'paused', paused_at = ?, paused_due = ?, paused_late_ms = ?, answer_by = ?, pause_used = 1,
          late_status = CASE WHEN late_status = 'pending' THEN 'lapsed' ELSE late_status END
@@ -405,7 +412,7 @@ export function requestLate(techToken: string, minutes: unknown): void {
     const m = Number(minutes);
     if (!Number.isInteger(m) || m < 1 || m > 60) throw new UserError(400, 'Ask for between 1 and 60 more minutes.');
     const delta = m * 60_000;
-    if (job.closes_at! + delta + bondPeriodMs(INTERVAL_MS[job.pay_every]) > job.created_at + config.maxJobMs)
+    if (job.closes_at! + delta + afterCloseMs(INTERVAL_MS[job.pay_every]) > job.created_at + config.maxJobMs)
       throw new UserError(400, 'That would push the job past the 12-hour limit: a job must be able to finish within 12 hours of locking the bond. Ask for less time.');
     const r = db.prepare("UPDATE jobs SET late_status = 'pending', late_delta_ms = ?, late_asked_at = ? WHERE id = ? AND state = 'accepted' AND late_status IS NULL").run(delta, t, job.id);
     if (Number(r.changes) !== 1) throw new UserError(409, 'This job has changed. Look at it again.');
@@ -446,7 +453,7 @@ export function cancel(id: string, secret: string | undefined): { result: string
   return tx(() => {
     const job = needCustomer(q.job(id), secret);
     if (job.result === 'cancelled') return { result: 'cancelled' };
-    if (!LIVE.includes(job.state)) throw new UserError(409, job.arrived_at ? "The technician's arrival has already been confirmed, so this job can't be cancelled now." : 'This job has already finished.');
+    if (!LIVE.includes(job.state)) throw new UserError(409, job.arrived_at ? "The tradesperson's arrival has already been confirmed, so this job can't be cancelled now." : 'This job has already finished.');
     const pay = stayPaidAt(job, now());
     if (!finalizeIn(id, 'cancelled', pay, null, LIVE)) throw new UserError(409, 'This job has already finished.');
     console.log(`job ${id}: cancelled by the customer, ${pay} slices stay paid`);
@@ -501,7 +508,8 @@ export function customerView(id: string, custSecret: string | undefined) {
   if (!job || job.state === 'locking') throw new UserError(404, 'No such job.');
   const mine = custMatches(job, custSecret);
   const slices = sliceView(job.id);
-  if (job.state === 'offered') return { ...summary(job, slices), viewer: 'visitor' as const };
+  // Before accepting, the customer is told how long they would have to answer an "I'm here".
+  if (job.state === 'offered') return { ...summary(job, slices), viewer: 'visitor' as const, answerAfterCloseMs: settings.num('answer_after_close_ms') };
   if (!mine) {
     // Someone without the accepting browser's cookie: no code, no live detail.
     const active = LIVE.includes(job.state);
@@ -513,8 +521,8 @@ export function customerView(id: string, custSecret: string | undefined) {
   const t = now();
   // What cancelling would leave paid if confirmed right now. Counted again, by the server, when they do confirm.
   const cancelNow = active ? { stayPaid: stayPaidAt(job, t), returned: SLICES - stayPaidAt(job, t) } : null;
-  // `privatePath` goes only to a browser that proved it is the customer's: never to the technician, never to another browser.
-  return { ...summary(job, slices), viewer: 'customer' as const, cancelNow, code: active ? currentCode(job.code_secret) : null, privatePath: `/c/${job.id}#${custSecret}` };
+  // `privatePath` goes only to a browser that proved it is the customer's, and only while the link still works.
+  return { ...summary(job, slices), viewer: 'customer' as const, cancelNow, code: active ? currentCode(job.code_secret) : null, ...(active ? { privatePath: `/c/${job.id}#${custSecret}` } : {}) };
 }
 
 export function paymentRecord(id: string) {
@@ -603,7 +611,7 @@ function markLost(jobId: string, n: number) {
     db.prepare("UPDATE slices SET state = 'returned', lost = 1, updated_at = ? WHERE job_id = ? AND n = ?").run(now(), jobId, n);
     ledger(jobId, 'tech', 1, `slice ${n} returned: its lock was gone, so it could not be paid`);
     // No link, code or secret: only a short reference an operator can look up.
-    raiseAlert(`Vouch: slice ${n} of job ${jobId.slice(0, 4)} was owed to a customer but its lock was gone, so it could not be paid. It was returned to the technician. Check the nodes.`);
+    raiseAlert(`Vouch: slice ${n} of job ${jobId.slice(0, 4)} was owed to a customer but its lock was gone, so it could not be paid. It was returned to the tradesperson. Check the nodes.`);
     return true;
   });
   if (done) console.error(`job ${jobId} slice ${n}: owed but its lock is gone; recorded as returned, not paid, and alerted`);
@@ -779,8 +787,8 @@ export function recoverOnStart() {
         const pausedGap = job.state === 'paused' ? Math.max(0, t - Math.max(beat, job.paused_at!)) : 0;
         if (overlap <= 0 && pausedGap <= 0) continue;
         const closesAt = job.closes_at! + overlap;
-        db.prepare("UPDATE jobs SET closes_at = ?, downtime_ms = downtime_ms + ?, answer_by = CASE WHEN answer_by IS NULL THEN NULL ELSE answer_by + ? END, state = CASE WHEN state IN ('accepted','late') AND ? > ? THEN 'accepted' ELSE state END WHERE id = ?")
-          .run(closesAt, overlap, pausedGap, closesAt, t, job.id);
+        db.prepare("UPDATE jobs SET closes_at = ?, downtime_ms = downtime_ms + ?, answer_by = CASE WHEN answer_by IS NULL THEN NULL ELSE MIN(answer_by + ?, created_at + ?) END, state = CASE WHEN state IN ('accepted','late') AND ? > ? THEN 'accepted' ELSE state END WHERE id = ?")
+          .run(closesAt, overlap, pausedGap, config.maxJobMs, closesAt, t, job.id);
         console.log(`job ${job.id}: Vouch was down for ${Math.round((t - beat) / 1000)} s; ${Math.round(overlap / 1000)} s of it was after the window closed and is not charged`);
       }
     }

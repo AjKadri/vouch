@@ -258,9 +258,9 @@ describe('guest limits', () => {
     f.jobs.accept(a.id); // 1-minute window, a slice every 10 s: over in at most 160 s
     e = await again();
     expect(e.message).toMatch(/job in progress.*if nothing changes, that is within 3 minutes/);
-    f.jobs.here(a.techToken); // paused: the customer has until the answer deadline, 5 minutes
+    f.jobs.here(a.techToken); // paused: the customer has until 10 minutes after the 1-minute window closes
     e = await again();
-    expect(e.message).toMatch(/within 6 minutes/);
+    expect(e.message).toMatch(/within 12 minutes/);
   });
   it('two creations at the same instant by one visitor: exactly one wins', async () => {
     const f = await fresh();

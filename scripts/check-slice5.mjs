@@ -3,8 +3,8 @@
 // channels for about seven minutes, and restarts vouch-app once (to prove the slow-guessing count survives a restart).
 //
 // Run it only when nobody is using the app. It refuses to start if anything is held or unfinished, touches only jobs it creates
-// (each carries a per-run name tag), turns the per-visitor limits off for its own run, shortens the customer's answer time to 20 s
-// (setting `answer_ms`), and puts every setting back.
+// (each carries a per-run name tag), turns the per-visitor limits off for its own run, checks the 10-minute answer time once at
+// its real value, then shortens it (settings `answer_ms` and `answer_after_close_ms`), and puts every setting back.
 //
 //   node scripts/check-slice5.mjs
 //
@@ -109,7 +109,6 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
     process.exit(3);
   }
   limitsOff();
-  setSetting('answer_ms', 20_000);
   let strangers = 0;
   setInterval(async () => {
     try {
@@ -119,6 +118,23 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
     } catch {}
   }, 15_000).unref();
   expect('start: nothing locked on either node, the app holds nothing', true, `${total0} CKB in total`);
+
+  {
+    // The real answer time, before anything is shortened: an early tap, then cancel.
+    const J = await mk();
+    const offer = (await api(J.stranger, `/api/c/${J.id}`)).json;
+    expect('before accepting, the customer is told the answer time: 10 minutes after the window closes', offer.answerAfterCloseMs === 600_000, `${offer.answerAfterCloseMs}`);
+    await accept(J);
+    const tap = await post(J, 'tech', 'here');
+    expect('every 10 s: the answer deadline is 10 minutes after the window closes', tap.status === 200 && tap.json.answerBy === J.closes + 600_000, `${(tap.json.answerBy - J.closes) / 1000} s after`);
+    await post(J, 'cust', 'cancel');
+    await done(J);
+    const again = await post(J, 'cust', 'claim', { secret: J.secret });
+    expect('once the job has ended its private link is refused (410)', again.status === 410, `${again.status}`);
+  }
+  // Shortened for the rest of the run, so an unanswered "I'm here" ends with the bond period instead of after 10 minutes.
+  setSetting('answer_ms', 20_000);
+  setSetting('answer_after_close_ms', 0);
 
   // Phases A and B and the 20 wrong guesses of D run side by side (11 bonds); then C; then D's restart, alone.
   let A = {}, B = {}, D = {}, fails = 0;
@@ -261,7 +277,7 @@ const hoursLeft = (e) => (Number(BigInt(e)) - Date.now()) / 3.6e6;
   }
   {
     // 12-hour limit: a fixed time so late that 1 more minute would push the job past 12 hours from locking.
-    const at = Date.now() + 12 * 3600_000 - 100_000 - 30_000; // the bond period is 100 s
+    const at = Date.now() + 12 * 3600_000 - 600_000 - 30_000; // a job keeps 10 minutes after its window closes
     const J = await mk({ window: { kind: 'fixed', at } });
     await accept(J);
     const r = await post(J, 'tech', 'late', { minutes: 1 });

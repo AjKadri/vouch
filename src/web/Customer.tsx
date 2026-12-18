@@ -9,6 +9,7 @@ type CustJob = Ending & {
   payEvery?: string; payEveryLabel?: string; windowKind?: string; windowMinutes?: number; closesAt?: number | null; arrivedAt?: number | null;
   serverNow: number; paid?: number; returned?: number; lost?: number; due?: number; slices?: SliceV[]; code?: { value: string; expiresAt: number } | null;
   privatePath?: string;
+  answerAfterCloseMs?: number;
   pausedAt?: number | null; answerBy?: number | null; notHereAt?: number | null;
   cancelNow?: { stayPaid: number; returned: number } | null;
   lateRequest?: { status: string; moveMs: number; originalClosesAt: number; newClosesAt: number | null } | null;
@@ -19,12 +20,27 @@ const store = {
   set: (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
 
+/** The customer's private link stays out of sight until asked for, so it isn't copied into a chat by reflex. */
+export function PrivateLink({ link, techName, startOpen = false }: { link: string; techName: string; startOpen?: boolean }) {
+  const [open, setOpen] = useState(startOpen);
+  if (!open) return <p><button type="button" className="linklike" onClick={() => setOpen(true)}>Switching phones?</button></p>;
+  return (
+    <div className="card">
+      <b>Your private link</b>
+      <p className="muted">Switching phones, or this page opened inside WhatsApp? Open this link on your other phone or browser to get back to this same job. It holds the arrival code, so keep it to yourself and never send it to {techName}. It stops working when the job ends.</p>
+      <p><b>Never open this on the tradesperson's phone.</b></p>
+      <div className="link">
+        <input readOnly value={link} onFocus={(e) => e.target.select()} aria-label="Your private link" />
+      </div>
+    </div>
+  );
+}
+
 export function Customer({ id }: { id: string }) {
   const [tick, setTick] = useState(0);
   const { data: j, error, now, reload } = usePoll<CustJob>(`/api/c/${id}`, tick);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [copied, setCopied] = useState(false);
   const [claimMsg, setClaimMsg] = useState('');
   const [asking, setAsking] = useState(false); // the cancel screen is open
 
@@ -69,7 +85,7 @@ export function Customer({ id }: { id: string }) {
             <p className="muted">If that wasn't you, don't rely on it. Ask for a new link.</p>
           </div>
         ) : closed ? <div className="card">{customerEnding(j, j.techName)}</div>
-          : <div className="card">This job was accepted on another device, and it has ended. If that was you, open your private link to see how.</div>}
+          : <div className="card">This job was accepted on another device, and it has ended.</div>}
       </main>
     );
   }
@@ -95,6 +111,7 @@ export function Customer({ id }: { id: string }) {
           <p>Locked now: <b>{j.slices!.length} of 10</b> slices.</p>
           <Slices slices={j.slices!} paidTo="you" returnedTo={j.techName} />
           <details><summary className="muted">Lock hashes, for checking</summary>{j.slices!.map((s) => <div key={s.n} className="mono">{s.n}. {s.hash}</div>)}</details>
+          <p>If {j.techName} taps "I'm here", you'll have at least <b>{Math.round(j.answerAfterCloseMs! / 60_000)} minutes after the arrival window closes</b> to answer.</p>
           <p className="muted">Opening this page doesn't accept anything. Nothing starts until you tap Accept.</p>
           <div className="actions">
             <button type="button" disabled={busy} onClick={() => void act('accept')}>Accept</button>
@@ -109,7 +126,7 @@ export function Customer({ id }: { id: string }) {
           {j.state === 'paused' ? (
             <>
               <span className="badge">Paused</span>
-              <p style={{ margin: '8px 0' }}><b>{j.techName} says they're at your door.</b> Are they?</p>
+              <p style={{ margin: '8px 0' }}><b>Is {j.techName} at your door right now?</b></p>
               <div className="actions">
                 <button type="button" disabled={busy} onClick={() => void act('confirm', { answer: 'yes' })}>Yes, they're here</button>
                 <button type="button" className="secondary" disabled={busy} onClick={() => void act('confirm', { answer: 'not_here' })}>No, they're not here</button>
@@ -125,7 +142,7 @@ export function Customer({ id }: { id: string }) {
           <p className="muted">Pays {j.payEveryLabel} after the window closes.</p>
           {j.code && (
             <>
-              <b>Show this code to {j.techName} when they arrive</b>
+              <b>{j.state === 'paused' ? `Showing this code now counts as 'yes, they're here' since ${fmtClock(j.pausedAt!)}. If they arrived later, tap 'No, they're not here' first.` : `Show this code to ${j.techName} when they arrive`}</b>
               <div className="big code" aria-label="Arrival code">{j.code.value}</div>
               <div className="muted">Changes in {Math.max(0, Math.ceil((j.code.expiresAt - t) / 1000))}s</div>
             </>
@@ -187,16 +204,7 @@ export function Customer({ id }: { id: string }) {
 
       {live && <p className="muted"><b>Known limitation:</b> if you say "not here" while {j.techName} is really at your door, the clock starts again and they can lose up to the whole 10 CKB bond. Please answer honestly.</p>}
 
-      {privateLink && (
-        <div className="card">
-          <b>Your private link</b>
-          <p className="muted">Switching phones, or this page opened inside WhatsApp? Open this link on the other phone or browser to get back to this same job. It holds the arrival code, so keep it to yourself and never send it to {j.techName}.</p>
-          <div className="link">
-            <input readOnly value={privateLink} onFocus={(e) => e.target.select()} aria-label="Your private link" />
-            <button type="button" className="secondary" onClick={() => { void navigator.clipboard?.writeText(privateLink).then(() => setCopied(true), () => setCopied(false)); }}>{copied ? 'Copied' : 'Copy'}</button>
-          </div>
-        </div>
-      )}
+      {privateLink && <PrivateLink link={privateLink} techName={j.techName} />}
     </main>
   );
 }

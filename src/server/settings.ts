@@ -1,3 +1,4 @@
+import { ANSWER_AFTER_CLOSE_MS } from './clock.js';
 import { db } from './db.js';
 
 // Operator overrides live in the database so they can change without a restart. Defaults come from PLAN.md.
@@ -6,7 +7,8 @@ const DEFAULTS = {
   refill_amount: 100,         // CKB per refill, never more than cust can spare on that channel
   alert_below: 200,           // CKB: alert and stop new jobs when tech's total spendable funds stay below this
   offer_ttl_ms: 15 * 60_000,  // an unaccepted offer returns its bond after this long
-  answer_ms: 5 * 60_000,      // how long a customer has to answer "I'm here", counted from the tap (or until the bond period ends, if later)
+  answer_ms: 5 * 60_000,      // how long a customer has to answer "I'm here", counted from the tap, if that is later than the next line
+  answer_after_close_ms: ANSWER_AFTER_CLOSE_MS, // and never before this long after the window closes (or the bond period, if longer)
   guest_limits: 1,            // 0 turns the per-visitor and per-address limits off; only the operator's own checks do that
   visitor_active_max: 1,      // active bonds per visitor
   visitor_daily_max: 20,      // jobs per visitor in 24 hours

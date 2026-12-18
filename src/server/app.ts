@@ -7,7 +7,7 @@ import { UserError } from './jobs.js';
 import * as fiber from './fiber.js';
 import * as funds from './funds.js';
 import * as settings from './settings.js';
-import { withPreview } from './preview.js';
+import { withPreview, withSitePreview } from './preview.js';
 import { ipHash, requestLimit } from './limits.js';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -87,8 +87,11 @@ app.post('/api/c/:id/decline', wrap((req, res) => {
 // Static site and single-page-app fallback
 const web = resolve(config.webDir);
 if (existsSync(web)) {
-  app.use(express.static(web, { index: 'index.html' }));
+  // Built files under /assets carry a hash in their name, so they can be kept.
+  app.use(express.static(web, { index: false, setHeaders: (res, path) => { if (path.includes('/assets/')) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable'); } }));
   const shell = () => readFileSync(resolve(web, 'index.html'), 'utf8');
+  // The landing page and the app carry the site's own preview.
+  app.get(['/', '/app'], (req, res) => { res.type('html').send(withSitePreview(shell(), `${req.protocol}://${req.get('host') ?? ''}`, req.path)); });
   // The technician's page is private: keep it out of search engines. It carries no preview.
   app.get(/^\/t\/.*/, (_req, res) => { res.setHeader('X-Robots-Tag', 'noindex, nofollow'); res.type('html').send(shell()); });
   // The customer link is what gets pasted into WhatsApp. Whatever fetches it for a preview only ever reads: opening the

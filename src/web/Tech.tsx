@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, fmtClock, fmtDur, usePoll } from './api';
 import { Slices, TestNotice, type SliceV } from './Slices';
+import { ArrivalForm, StateBadge } from './views';
 import { techEnding, type Ending } from './endings';
 import { copyText, shareMessage, shareMode, whatsappUrl, whatsappWebUrl, TECH_KEY, TECH_NAME_KEY } from './share';
 
@@ -107,14 +108,7 @@ export function Tech({ token }: { token: string }) {
               <span className="badge late">{Math.min(10, j.due)} of 10 slices due · {j.paid} CKB paid to {j.customerName}</span></>
           )}
           {j.notHereAt && j.state !== 'paused' && <div className="warn" role="status"><b>{j.customerName} said you're not there.</b> The clock is running again and the time you missed has been counted. You can still confirm with their code.</div>}
-          <form onSubmit={arrive}>
-            <label htmlFor="code">At the door? Enter the code on the customer's screen</label>
-            <div className="link">
-              <input id="code" type="text" inputMode="numeric" autoComplete="off" maxLength={6} value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))} placeholder="6 digits" />
-              <button type="submit" disabled={busy || code.length !== 6}>Confirm arrival</button>
-            </div>
-            {msg && <div className="error" role="alert">{msg}</div>}
-          </form>
+          <ArrivalForm code={code} setCode={setCode} onSubmit={arrive} busy={busy} msg={msg} />
           {j.state !== 'paused' && !j.pauseUsed && (
             <div style={{ marginTop: 14 }}>
               <b>Customer won't show the code?</b>
@@ -156,10 +150,10 @@ export function Tech({ token }: { token: string }) {
 
       {(j.state === 'returning' || j.state === 'done') && (
         <div className="card">
-          <span className={`badge ${j.state === 'done' ? 'done' : ''}`}>{j.state === 'done' ? 'Finished' : 'Settling'}</span>
+          <StateBadge done={j.state === 'done'} />
           <p>{techEnding(j, j.customerName)}</p>
           <p><b>{j.paid} CKB</b> paid to {j.customerName} · <b>{j.returned} CKB</b> returned to you</p>
-          {j.state === 'done' && <div className="actions"><a className="button" href="/">Create a new job</a></div>}
+          {j.state === 'done' && <div className="actions"><a className="button" href="/app">Create a new job</a></div>}
         </div>
       )}
 

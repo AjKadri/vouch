@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, fmtClock, fmtDur, usePoll } from './api';
 import { Slices, TestNotice, type SliceV } from './Slices';
+import { ArrivalCode, LateBy, OfferTerms, StateBadge } from './views';
 import { custKey } from './share';
 import { closedUnaccepted, customerEnding, customerHeading, type Ending } from './endings';
 
@@ -105,9 +106,7 @@ export function Customer({ id }: { id: string }) {
 
       {j.state === 'offered' && (
         <div className="card">
-          <p><b>{j.techName}</b> promises to arrive <b>{when}</b>.</p>
-          <p>They have locked <b>10 test CKB</b> behind that promise. If they're late, you're paid <b>1 CKB {j.payEveryLabel}</b> you wait, up to 10 CKB. If they're on time, you get nothing and they keep it all.</p>
-          <p className="muted"><b>Pays {j.payEveryLabel}.</b> The window starts the moment you tap Accept, and the clock starts when it closes.</p>
+          <OfferTerms techName={j.techName} when={when} payEveryLabel={j.payEveryLabel!} />
           <p>Locked now: <b>{j.slices!.length} of 10</b> slices.</p>
           <Slices slices={j.slices!} paidTo="you" returnedTo={j.techName} />
           <details><summary className="muted">Lock hashes, for checking</summary>{j.slices!.map((s) => <div key={s.n} className="mono">{s.n}. {s.hash}</div>)}</details>
@@ -137,15 +136,13 @@ export function Customer({ id }: { id: string }) {
           ) : j.state === 'accepted' && j.closesAt && t <= j.closesAt ? (
             <>Arrival promised by <b>{fmtClock(j.closesAt)}</b><div className="big">{fmtDur(j.closesAt - t)}</div></>
           ) : (
-            <>{j.techName} is late by<div className="big">{fmtDur(lateMs)}</div><b>{j.paid} CKB</b> paid to you so far.</>
+            <LateBy techName={j.techName} lateMs={lateMs} paid={j.paid!} />
           )}
           <p className="muted">Pays {j.payEveryLabel} after the window closes.</p>
           {j.code && (
-            <>
-              <b>{j.state === 'paused' ? `Showing this code now counts as 'yes, they're here' since ${fmtClock(j.pausedAt!)}. If they arrived later, tap 'No, they're not here' first.` : `Show this code to ${j.techName} when they arrive`}</b>
-              <div className="big code" aria-label="Arrival code">{j.code.value}</div>
-              <div className="muted">Changes in {Math.max(0, Math.ceil((j.code.expiresAt - t) / 1000))}s</div>
-            </>
+            <ArrivalCode
+              title={j.state === 'paused' ? `Showing this code now counts as 'yes, they're here' since ${fmtClock(j.pausedAt!)}. If they arrived later, tap 'No, they're not here' first.` : `Show this code to ${j.techName} when they arrive`}
+              value={j.code.value} secondsLeft={Math.max(0, Math.ceil((j.code.expiresAt - t) / 1000))} />
           )}
         </div>
       )}
@@ -165,7 +162,7 @@ export function Customer({ id }: { id: string }) {
 
       {(j.state === 'returning' || j.state === 'done') && (
         <div className="card">
-          <span className={`badge ${j.state === 'done' ? 'done' : ''}`}>{j.state === 'done' ? 'Finished' : 'Settling'}</span>
+          <StateBadge done={j.state === 'done'} />
           <p>{customerEnding(j, j.techName)}</p>
           {j.acceptedAt && <p><b>{j.paid} CKB</b> paid to you · <b>{j.returned} CKB</b> returned to {j.techName}</p>}
         </div>

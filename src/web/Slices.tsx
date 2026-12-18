@@ -10,7 +10,7 @@ export function Slices({ slices, paidTo, returnedTo }: { slices: SliceV[]; paidT
       <div className="slices">
         {slices.map((s) => <div key={s.n} className={`slice ${s.lost ? 'lost' : s.state}`} title={title(s)}>{s.n}</div>)}
       </div>
-      <div className="legend">Grey: locked. Red: paid to {paidTo}. Green: returned to {returnedTo}. Yellow: moving. Striped: couldn't be paid.</div>
+      <div className="legend">Plain: locked. Indigo: paid to {paidTo}. Green: returned to {returnedTo}. Pale indigo: moving. Striped: couldn't be paid.</div>
     </>
   );
 }
@@ -18,7 +18,7 @@ export function Slices({ slices, paidTo, returnedTo }: { slices: SliceV[]; paidT
 export function TestNotice() {
   return (
     <div className="notice">
-      Test money. Payments between Vouch's two nodes are real Fiber testnet payments; balances shown to users are entries in Vouch's database and can't be withdrawn. Vouch runs both nodes and holds the release keys.
+      Test money only. Payments between Vouch's two Fiber nodes are real testnet payments. Your balance is an entry in Vouch's database and can't be withdrawn. Vouch runs both nodes and holds the release keys.
     </div>
   );
 }

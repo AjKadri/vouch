@@ -2,7 +2,7 @@
 
 A tradesperson you've never met, such as a carpenter, plumber or electrician, locks money behind their arrival time. If they're late, you're paid for every interval you wait.
 
-**Live:** https://vouch.ajkadri.dev (testnet money, no account, wallet or install)
+**Live:** https://vouch.ajkadri.dev (testnet money, no account, wallet or install). The app itself is at [/app](https://vouch.ajkadri.dev/app).
 
 Built on [Fiber Network](https://github.com/nervosnetwork/fiber), CKB's payment channel network.
 
@@ -58,6 +58,8 @@ To run the app:
 ```bash
 npm run build
 ```
+
+The build downloads the headline font, General Sans, from Fontshare.
 
 ```bash
 node dist/server.mjs

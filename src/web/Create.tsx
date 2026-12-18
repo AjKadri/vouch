@@ -7,10 +7,12 @@ export function Create() {
   // Filled in from the last job on this device, so "Create a new job" doesn't ask for it again.
   const [techName, setTechName] = useState(() => { try { return localStorage.getItem(TECH_NAME_KEY) ?? ''; } catch { return ''; } });
   const [customerName, setCustomerName] = useState('');
+  // The landing page's "Try it" opens the form with quick settings already chosen.
+  const quick = new URLSearchParams(location.search).has('quick');
   const [kind, setKind] = useState<'relative' | 'fixed'>('relative');
-  const [minutes, setMinutes] = useState(15);
+  const [minutes, setMinutes] = useState(quick ? 1 : 15);
   const [time, setTime] = useState('');
-  const [payEvery, setPayEvery] = useState<'minute' | '10s'>('minute');
+  const [payEvery, setPayEvery] = useState<'minute' | '10s'>(quick ? '10s' : 'minute');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [open, setOpen] = useState<{ token: string; customerName: string } | null>(null);
@@ -50,9 +52,10 @@ export function Create() {
 
   return (
     <main>
-      <h1>Vouch</h1>
+      <h1>New job</h1>
       <p className="sub">Lock money behind your arrival time. If you're late, the customer is paid for every interval they wait.</p>
       <TestNotice />
+      {quick && <p className="muted">Quick settings are on: a 1 minute window that pays every 10 seconds. Change them below if you like.</p>}
       {open && <div className="card"><b>You have a job in progress</b> for {open.customerName}. <a href={`/t/${open.token}`}>Open it</a></div>}
       <form className="card" onSubmit={submit}>
         <label htmlFor="tn">Your name</label>

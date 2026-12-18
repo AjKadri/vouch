@@ -30,3 +30,6 @@ dist/
 data/
 *.db
 *.db-*
+
+# Fetched at build time (scripts/fetch-fonts.mjs)
+public/fonts/

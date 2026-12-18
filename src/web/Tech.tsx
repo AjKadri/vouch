@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, fmtClock, fmtDur, usePoll } from './api';
 import { Slices, TestNotice, type SliceV } from './Slices';
-import { ArrivalForm, StateBadge } from './views';
+import { ArrivalForm, MessageBox, StateBadge } from './views';
 import { techEnding, type Ending } from './endings';
 import { copyText, shareMessage, shareMode, whatsappUrl, whatsappWebUrl, TECH_KEY, TECH_NAME_KEY } from './share';
 
@@ -79,7 +79,7 @@ export function Tech({ token }: { token: string }) {
               mode === 'phone-menu' ? 'This opens your phone\'s share menu: choose WhatsApp, then the customer. If WhatsApp is not listed, or opens without the message, tap Copy message and paste it there.' :
               'This opens WhatsApp. If it opens without the message, tap Copy message and paste it there.'}
           </p>
-          <textarea readOnly className="msg" value={text} rows={5} onFocus={(e) => e.target.select()} aria-label="The message for the customer" />
+          <MessageBox text={text} />
           <div className="link" style={{ marginTop: 8 }}>
             <input readOnly value={link} onFocus={(e) => e.target.select()} aria-label="Customer link" />
             <button type="button" className="secondary" onClick={() => void copy('link', link)}>{copied === 'link' ? 'Copied' : 'Copy link'}</button>

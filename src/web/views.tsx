@@ -17,9 +17,9 @@ export function AppBar() {
 export function OfferTerms({ techName, when, payEveryLabel }: { techName: string; when: string; payEveryLabel: string }) {
   return (
     <>
-      <p><b>{techName}</b> promises to arrive <b>{when}</b>.</p>
-      <p>They have locked <b>10 test CKB</b> behind that promise. If they're late, you're paid <b>1 CKB {payEveryLabel}</b> you wait, up to 10 CKB. If they're on time, the bond goes back to them.</p>
-      <p className="muted"><b>Pays {payEveryLabel}.</b> The window starts the moment you tap Accept, and the clock starts when it closes.</p>
+      <p>{techName} promises to arrive {when}.</p>
+      <p>They have locked <b>10 test CKB</b> behind that promise. If they're late, you're paid <b>1 CKB</b> {payEveryLabel} you wait, up to 10 CKB. If they're on time, the bond goes back to them.</p>
+      <p className="muted">Pays {payEveryLabel}. The window starts the moment you tap Accept, and the clock starts when it closes.</p>
     </>
   );
 }
@@ -53,4 +53,14 @@ export function ArrivalForm({ code, setCode, onSubmit, busy, msg }: { code: stri
 
 export function StateBadge({ done }: { done: boolean }) {
   return <span className={`badge ${done ? 'done' : ''}`}>{done ? 'Finished' : 'Settling'}</span>;
+}
+
+/** A read-only box as tall as its text, so no line is ever cut in half. */
+export function MessageBox({ text }: { text: string }) {
+  const fit = (el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+  };
+  return <textarea ref={fit} readOnly className="msg" rows={3} value={text} onFocus={(e) => e.target.select()} aria-label="The message for the customer" />;
 }

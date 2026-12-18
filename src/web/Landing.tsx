@@ -3,7 +3,7 @@ import './landing.css';
 import { Slices, type SliceV } from './Slices';
 import { techEnding } from './endings';
 import { shareMessage } from './share';
-import { ArrivalCode, ArrivalForm, LateBy, Mark, OfferTerms, StateBadge } from './views';
+import { ArrivalCode, ArrivalForm, LateBy, Mark, MessageBox, OfferTerms, StateBadge } from './views';
 
 const REPO = 'https://github.com/AjKadri/vouch';
 
@@ -25,7 +25,7 @@ function Screen({ step, t }: { step: number; t: number }) {
         <div className="card">
           <p><b>Send Mrs Okoye this message.</b> The bond is locked. Nothing starts until they accept.</p>
           <div className="actions"><span className="button wa">Share on WhatsApp</span></div>
-          <textarea readOnly className="msg" rows={8} value={text} />
+          <MessageBox text={text} />
         </div>
         <Slices slices={slices(0)} paidTo="Mrs Okoye" returnedTo="you" />
       </>
@@ -212,7 +212,7 @@ export function Landing() {
         </div>
         <div className="wrap">
           <div className="hero-copy">
-            <h1><span>Put money behind</span> <span>your word.</span></h1>
+            <h1><span>Put money behind</span> <span>your word</span></h1>
             <p>Lock a bond on your arrival time. If you're late, your customer is paid for the time they wait.</p>
             <div className="actions">
               <a className="button" href="/app?quick=1">Try it →</a>
@@ -233,7 +233,7 @@ export function Landing() {
 
       <section className="block">
         <div className="wrap">
-          <h2>Strangers don't trust a tradesperson{" "}<br />they don't know.</h2>
+          <h2>Strangers don't trust a tradesperson{" "}<br />they don't know</h2>
           <p className="lede">Anyone can say "I'll be there at 9." A new customer has to give up part of a day on your word alone, so they hire someone a friend knows.</p>
           <div className="split">
             <div>
@@ -265,7 +265,7 @@ export function Landing() {
 
       <section className="block">
         <div className="wrap">
-          <h2>Each bond is 10 hold invoices,{" "}<br />released one by one.</h2>
+          <h2>Each bond is 10 hold invoices,{" "}<br />released one by one</h2>
           <p className="lede">Vouch runs on Fiber, the payment channel network of CKB. A hold invoice locks a payment without handing it over: the receiver gets it only when a secret is released.</p>
           <div className="fiber-grid">
             <div><h3>Locked</h3><Slices slices={slices(0)} paidTo="the customer" returnedTo="the tradesperson" /><p>All 10 are locked before the customer can accept, 1 test CKB each.</p></div>
@@ -312,7 +312,7 @@ export function Landing() {
 
       <section className="closing">
         <div className="wrap">
-          <h2>Try it with a <span style={{ whiteSpace: 'nowrap' }}>one-minute</span> window.</h2>
+          <h2>Try it with a <span style={{ whiteSpace: 'nowrap' }}>one-minute</span> window</h2>
           <p>Make a job and open its link on a second phone or in a private window. After you accept, the first slice pays in about 70 seconds.</p>
           <div className="actions"><a className="button" href="/app?quick=1">Try it →</a></div>
         </div>

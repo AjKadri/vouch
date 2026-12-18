@@ -102,15 +102,15 @@ export function Customer({ id }: { id: string }) {
   return (
     <main>
       <h1>{customerHeading(over, j, j.techName)}</h1>
-      <TestNotice />
+      <TestNotice full={j.state === 'offered'} />
 
       {j.state === 'offered' && (
         <div className="card">
           <OfferTerms techName={j.techName} when={when} payEveryLabel={j.payEveryLabel!} />
-          <p>Locked now: <b>{j.slices!.length} of 10</b> slices.</p>
+          <p>Locked now: {j.slices!.length} of 10 slices.</p>
           <Slices slices={j.slices!} paidTo="you" returnedTo={j.techName} />
           <details><summary className="muted">Lock hashes, for checking</summary>{j.slices!.map((s) => <div key={s.n} className="mono">{s.n}. {s.hash}</div>)}</details>
-          <p>If {j.techName} taps "I'm here", you'll have at least <b>{Math.round(j.answerAfterCloseMs! / 60_000)} minutes after the arrival window closes</b> to answer.</p>
+          <p>If {j.techName} taps "I'm here", you'll have at least {Math.round(j.answerAfterCloseMs! / 60_000)} minutes after the arrival window closes to answer.</p>
           <p className="muted">Opening this page doesn't accept anything. Nothing starts until you tap Accept.</p>
           <div className="actions">
             <button type="button" disabled={busy} onClick={() => void act('accept')}>Accept</button>

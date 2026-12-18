@@ -312,7 +312,7 @@ export function Landing() {
 
       <section className="closing">
         <div className="wrap">
-          <h2>Try it with a one-minute window.</h2>
+          <h2>Try it with a <span style={{ whiteSpace: 'nowrap' }}>one-minute</span> window.</h2>
           <p>Make a job and open its link on a second phone or in a private window. After you accept, the first slice pays in about 70 seconds.</p>
           <div className="actions"><a className="button" href="/app?quick=1">Try it →</a></div>
         </div>
